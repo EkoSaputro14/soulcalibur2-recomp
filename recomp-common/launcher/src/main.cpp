@@ -33,7 +33,7 @@
 #include <vector>
 
 #include "app.h"
-#include "proxy.h"
+#include "proxy.h"  // (and on Windows, windows.h: AttachConsole below)
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
 #include "imgui_internal.h"
@@ -69,10 +69,53 @@ void back_is_escape(SDL_Event& event) {
     }
 }
 
+// The gamepads ImGui moves the ring with: all of them, but the one being tested on the Controllers page (App::testing_pad),
+// whose buttons only show in the test. (The list is made again when the test starts or stops, or a gamepad comes or goes.)
+void navigation_pads(SDL_JoystickID testing) {
+    static SDL_JoystickID was = 0;
+    static int was_count = -1;
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&count);
+    if (testing != was || (testing && count != was_count)) {
+        if (!testing) {
+            ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
+        } else {
+            std::vector<SDL_Gamepad*> others;
+            for (int i = 0; i < count; i++) {
+                if (ids[i] == testing) {
+                    continue;
+                }
+                SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i]);
+                pad = pad ? pad : SDL_OpenGamepad(ids[i]);  // (opened for good, as the Controllers page does)
+                if (pad) {
+                    others.push_back(pad);
+                }
+            }
+            ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, others.data(), static_cast<int>(others.size()));
+        }
+        was = testing;
+        was_count = count;
+    }
+    SDL_free(ids);
+}
+
 // Dark unless the system says light: where it says nothing (Steam's Gaming Mode, which has no desktop to ask; a
 // desktop with no preference) the launcher matches Steam's own dark look
 bool system_dark() {
     return SDL_GetSystemTheme() != SDL_SYSTEM_THEME_LIGHT;
+}
+
+// The scale the player's display settings ask the UI to take (a Windows desktop at 150%: 1.5; macOS: 1, its window
+// coordinates already being points). SDL_GetWindowDisplayScale is the pixel density instead (2 on a Retina Mac),
+// which the renderer and ImGui's font rasterizer take into account themselves: scaling the style by it draws the
+// whole launcher twice as large, and pushes a row's control out of its card.
+float content_scale(SDL_Window* window) {
+    SDL_DisplayID display = window ? SDL_GetDisplayForWindow(window) : 0;
+    if (!display) {
+        display = SDL_GetPrimaryDisplay();
+    }
+    const float scale = SDL_GetDisplayContentScale(display);
+    return scale > 0.0f ? scale : 1.0f;
 }
 
 // --press: keys as the window would get them, and the buttons of a gamepad that exists only in the program.
@@ -251,6 +294,13 @@ struct TouchScroll {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    // (a windowed program has no console: started from one, its output goes there, unless it was sent elsewhere)
+    if (!GetStdHandle(STD_ERROR_HANDLE) && AttachConsole(ATTACH_PARENT_PROCESS)) {
+        freopen("CONOUT$", "w", stdout);
+        freopen("CONOUT$", "w", stderr);
+    }
+#endif
     std::string screenshot_prefix;
     std::string press;
     bool pressing = false;
@@ -339,7 +389,7 @@ int main(int argc, char** argv) {
     ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
 
     ui::set_dark(system_dark());
-    ui::apply_style(SDL_GetWindowDisplayScale(window));
+    ui::apply_style(content_scale(window));
     App app(window);
     if (!page_id.empty()) {
         app.set_page(page_id);
@@ -382,7 +432,16 @@ int main(int argc, char** argv) {
             }
             if (event.type == SDL_EVENT_SYSTEM_THEME_CHANGED) {
                 ui::set_dark(system_dark());
-                ui::apply_style(ui::scale());
+                ui::apply_style(content_scale(window));
+            }
+            // (the launcher on another display, with another scale setting: drawn as that display asks)
+            if ((event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) &&
+                event.window.windowID == SDL_GetWindowID(window)) {
+                const float asked = content_scale(window);
+                if (asked != ui::scale()) {
+                    ui::apply_style(asked);
+                    ui::load_fonts();
+                }
             }
             ui::request_frames(3);
         }
@@ -392,6 +451,7 @@ int main(int argc, char** argv) {
         }
         // (while a key or a button is being chosen for an action, it is not also a press of what the ring is on)
         io.ConfigFlags = app.navigation_paused() ? io.ConfigFlags & ~navigation : io.ConfigFlags | navigation;
+        navigation_pads(app.testing_pad());
         Uint64 now = SDL_GetTicksNS();
         ui::begin_frame(static_cast<float>(now - previous) / 1e9f);
         previous = now;

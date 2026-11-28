@@ -156,6 +156,20 @@ the character profiles and the arcade ranking. What it took:
   sampled white).
 - Stencil shadow volumes write no colour (mask 0) and the shadow fill tests
   the stencil; both work in the presenter as is.
+- Texture matrices on fixed-function vertices that a pixel shader shades
+  (`transform_texcoords`, 2026-11-17, issue #23): stage meshes keep their UVs
+  in 0..1 and tile, place and scroll them with `TEXTURETRANSFORMFLAGS` COUNT2
+  and the stage's texture matrix (device `+0x8c0 + 0x40 * stage`). The
+  combiner path passed the UV sets through, so every stage texture was drawn
+  once across its mesh. The adapter now applies the matrix to a copy of the
+  vertices. Checked against the GameCube disc in Dolphin (the same stage art).
+- Generated texture coordinates on the same vertices (2026-11-17, issue #23):
+  the shine on metal is a small environment map on stage 1 with
+  `TEXCOORDINDEX` CAMERASPACENORMAL or CAMERASPACEREFLECTIONVECTOR and COUNT2,
+  through the sphere map's matrix (0.5 g + 0.5, the stage's own texture matrix
+  at `+0x8c0 + 0x40 * stage`; the `+0xce0` block the DOA games use is zero
+  here). `transform_texcoords` makes the vector per vertex in camera space and
+  gives the stage a UV set of its own after the vertices'.
 
 Not yet: fixed-function lighting (lit draws use vertex colour), fog, specular
 (V1 reads zero), the back-buffer scale, C++ exception dispatch.
@@ -204,15 +218,24 @@ run. Two runner options avoid that:
   its own picks, which a hook replaces.
 
 `SC2_TEST_KEYS=SWAP:WHAT,...` does at those Swaps what a key or the menu would:
-`save`, `load` (slot 1), `over` (start over), `record`, `replay`, `slow`, `pause`
+`save`, `load` (slot 1), `over` (start over), `record`, `replay`, `slow`, `turbo` (8x, for long menu walks; the save prompts at boot want `full` speed), `full`, `pause`
 (the free camera's freeze, for pictures), `unlock`, `start` (Start held on controller 1 for six reads:
 an Arcade win pose skipped at about Swap 3910 with `SC2_TEST_KO=1`).
 
-Two more test aids: `SC2_TEST_KO=1` empties player 2's health in fights (an
+Weapon Master's map takes Start for its Command Menu (Weapon Select, Character Select, Shop, Save Data, Exit);
+its progress is saved only by Save Data. The yes/no prompts of the save screens open on No.
+
+Two more test aids: `SC2_TEST_KO=1` empties player 2's health in fights (`SC2_TEST_KO=1:N` only up to fight N of a
+Survival run, which then ends on a loss and shows its results; an
 Arcade run to the ending takes about eight minutes headless), and
 `SC2_TEST_ITEMS=FIRST-LAST` owns those items (the item states at 0x3BB368: 3 is
-had) at the title. Arcade's and VS Battle's character select is current scene
+had) at the title (`FIRST-LASTg`: the guests' own items too, sc2_guest_items.c). (Items 278-299 are the characters' own, their endings in the Museum's Demo Theater,
+Character Ending: 278 + the roster place.) Arcade's and VS Battle's character select is current scene
 10, a fight 7.
+
+`--export-pictures SWAP[:FOLDER]` runs the menu's Export pictures at that Swap (to FOLDER, or `pictures/` beside
+settings.ini), prints how many it wrote and ends the game (exit 1 when it failed): 72 from the US disc, 79 with
+both guests (`runtime/sc2_pictures.cpp`).
 
 ## A match
 
@@ -257,8 +280,43 @@ ear, a person playing.
   is: a match at 3x renders at 1920x1440.
 - SC2 has its own 16:9 mode, chosen by the Xbox video setting's widescreen
   bit; `RECOMP_D3D_WIDESCREEN=1` sets it (shared kernel_config) and the
-  presenter shows 16:9. Menus, select screens, the HUD and matches lay
-  themselves out for it (1707x960 at 2x).
+  presenter shows 16:9 (1707x960 at 2x). The game lays its fights' 2D out on
+  the same 640x480 either way, so shown 16:9 it was a third too wide (as the
+  Xbox's on a 16:9 television): screen-space draws (pretransformed, or
+  through an affine SetModelView composite) on the 640x448/480 picture are
+  drawn 3/4 as wide about its middle unless they span its whole width
+  (backgrounds, fades, effects): `widescreen_2d` in d3d8_draw_adapter.c.
+  In a band or panel built out to the left or right edge (a quarter of the
+  width or more: the versus screen's name bars, the menus' panels) the points
+  at the edge stay there, so it still reaches it and its pieces still meet;
+  narrower pieces there (the select frame's pillars, the menus' corner ornaments)
+  keep their narrowed shape and stay at the edge they touch.
+  Only the fights are shown so: outside scene 7 (fights, the attract mode's
+  too, but not their versus screen: the match's opening step [0x398942] 2,
+  and the first 60 frames of step 1, its crossfade into the stage), 9 (the attract mode's fighter profiles) and 13 (the Arcade ending)
+  a frame is drawn as the 4:3 game draws it (no narrowing, the cameras put
+  back to 0.77) and shown 4:3, black at the sides (the presenter's
+  `recomp_d3d_present_narrow`; `recomp_d3d8_frame_wide`, decided at each
+  Swap). The select screens' portraits and models had no 16:9 layout to
+  narrow into: their pieces came out squashed or out of place. Outside the
+  fights the 16:9 mode does narrow the game's own sprites (0x2ABC0 and the
+  others that ask 0x20250: x about 320 by [0x176D74]) by the 2D layer's
+  widescreen byte, [0x38E570] + 0x4C, copied at boot from the display's
+  0x38F908: in a frame shown 4:3 that byte is cleared (`follow_frame_shape`
+  in d3d8_adapter.c), so those frames get the game's 4:3 layout.
+  In the fights a plain-colour piece at an edge (the ends of the subtitles'
+  bar) stretches with the band it ends; a textured one keeps its shape.
+- `SetBackBufferScale(x, y)`: the 480-line 4:3 mode (display +0x44B = 2) sets
+  y 0.889 (0x38FAE0, and +0x620) and draws its 2D through SetModelView that
+  much shorter, from the viewport's top; the Xbox's display stretches the
+  scaled back buffer to the whole picture. The device here draws the 3D full
+  size, so orthographic SetModelView draws are stretched back alone
+  (`back_buffer_unscale`): before, the 4:3 menus' 2D stopped at 89% of the
+  height with black under it. The 16:9 mode (720 lines, +0x44B = 1) has 1.
+  Its cameras narrow their horizontal scale from 0.77 of the vertical to
+  0.612 where 16:9 needs 0.5775 (0.77 x 3/4), so the 3D was 6% too wide
+  as well: `widescreen_projection` narrows perspective projections with
+  that ratio.
 
 Next: the launcher and in-game menu, then a training mode.
 

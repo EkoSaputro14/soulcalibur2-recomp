@@ -18,10 +18,15 @@ struct DiscFile {
     Olnk::Reader read;   /* offsets from the file's start */
     uint64_t size = 0;
     std::string game_id; /* the GameCube disc's six-letter ID, the PS2's program name, else empty */
+    int version = -1;    /* the GameCube disc's version byte (0 for the retail USA disc), else -1 */
     /* The disc's program (the Xbox's Default.xbe, the GameCube's boot.dol, the PS2's SLUS_206.43; for a
        root.olk given itself, the file of that name beside it); throws Error
        when it cannot be read. */
     std::function<Bytes()> program;
+    /* A track of the disc's music (bgm.afs, an AFS archive: 'AFS', u32 count, then u32 offset and size of each, from
+       the archive's start) for the GameCube disc (and a root.olk given itself, its bgm.afs beside it), else empty;
+       throws Error when it cannot be read. */
+    std::function<Bytes(uint32_t)> music;
 };
 
 /* root.olk from an Xbox disc image (XDVDFS), or a root.olk file itself. */

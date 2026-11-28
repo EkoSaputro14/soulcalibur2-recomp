@@ -310,13 +310,19 @@ Still to do:
   Profiles, Exhibition Theater and Battle Theater take the guests as any other
   character. The Art Gallery (table 0x34E578: 45 slots a gallery, each a
   thumbnail in the gallery's bank and the /2 entry of its picture; grid set by
-  0xDCFA0) now has the guests' pictures: the guests' file appends their
-  thumbnails (roster.py; /2/395 Link's portrait, then Heihachi's portrait and
-  his two illustrations, /2/396 Link's three illustrations), and the game fills
-  the slots (sc2_guest.cpp, ApplyGallery): Hi-Res gets a fifth row (Link's and
-  Heihachi's portraits, Heihachi's illustrations, as Illustrations has only three
-  free slots), Illustrations Link's three. The pictures are /2/422-423 and
-  470-474. append_p8 now stores a picture at the next power of two (56 x 56
+  0xDCFA0) now has the guests' pictures, in the galleries their own discs have
+  them in: the guests' file appends their thumbnails (roster.py, Link's first;
+  /2/395 the portraits, /2/396 Link's three illustrations and Heihachi's two,
+  /2/397 their Special pictures), and the game fills the slots (sc2_guest.cpp,
+  ApplyGallery): Hi-Res gets a fifth row, Illustrations a tenth column (six rows would not fit the screen), Special a
+  third. The pictures are /2/422-423, 470-474, and for Special 479-482: each
+  disc has its own versions of Special's /2/493 and 495 (the black-and-white
+  pictures with Soul Edge and Soul Calibur, with Spawn, Link or Heihachi), which
+  the guests' file holds in entries the Xbox disc leaves empty. The program
+  indexes the table gallery x 45 + slot, and Illustrations then has 47: the
+  runtime keeps the galleries and writes the opened one to the table
+  (Illustrations' cells past 45 over Special's first slots), and clears the
+  gallery's list of cell sprites (+0x74, 45 entries) past the 45 (0xDD5B0). append_p8 now stores a picture at the next power of two (56 x 56
   thumbnails in 64 x 64), as the disc does.
 - Records and unlocks go by the 24-place roster (0x19CA20; 0x36A70 gives a
   character's place, 0x36A40 the character at a place). The guests now have
@@ -336,10 +342,39 @@ Still to do:
   it runs (`result_name`), where it showed what the buffer last held. The list of
   characters beaten in a run (0xD29A0, counts by ID at 0x398B8C, rows from the
   table's second copy) lends a beaten guest the row of a character beaten 0
-  times (`beaten_list`; not yet seen on screen).
+  times (`beaten_list`). The results screens reach 0xD29A0 through a jmp at 0xD2980, which the conversion makes a
+  direct call, so that address is hooked as well.
+- The results screen's frame (0xD2C90, run as a task through the jmp at 0xD2990) adds the counts of those 24 rows for
+  its total of wins (0xD2FDF), so the guests' wins were left out; it lends them rows the same way (`results_frame`).
+- Survival's courses (0x52FE0 by the fight, [0x398B30]: rows of character, level, stage, health; -2 a drawn
+  opponent) set Spawn (29) at fights 10 and 40 of the Extra courses, on stage 4, the guest slot's stage; the
+  GameCube's have Link (27) there and the PS2's Heihachi (28), on the same stage. Each of those fights draws one of
+  the three (`next_opponent`, the hook on the opponent choice 0x56250), one not yet met in the run first.
+  Those are the only Survival fights with a guest: the drawn opponents (0x523A0 by mode) leave out the guest slot,
+  Necrid, Inferno and the bonus fighters, and the PS2's leave out Heihachi the same way. The Xbox's let 27 and 28
+  through (never available there), so `survival_draw_allowed` leaves them out. On every disc stage 4 is the Chapel
+  and 6, Necrid's fights', the Egyptian Crypt.
+- Arcade draws its first six opponents (mode 1 of 0x56250) from 9-byte rows by the fight, one not yet met that the
+  mode lets in (0x464E0 column 1, or the bonus fighter test 0x46550); Extra Arcade's rows are at 0x1A0E27. Its rows
+  for fights 3 and 6 have Spawn, where the GameCube's (boot.dol, file offset 0x277647) have Link and the PS2's
+  (SLUS_206.43, 0x2F6E3F) Heihachi; fight 6's are Necrid (25), the three bonus fighters and the guest. Link and
+  Heihachi, never available on the Xbox, fail both tests, so they never came up. In those two draws Spawn's place is
+  one of the three, one not yet met and not the player's, and 0x46550 answers yes for the guests while the draw runs
+  (`next_opponent`).
+- Music: the GameCube's bgm.afs has two tracks the Xbox's lacks, 65 (3.5 s) and 66 (the Legend of Zelda theme,
+  102 s, ADX at 32 kHz with a loop); the Xbox's tracks from 65 on are the GameCube's from 67. The GameCube's music
+  start (0x8007E660, the Xbox's 0xF0360) plays track 66 in Link's fights by mode (runtime/sc2_guest_music.c has the
+  table); the guests' file carries the track (guest/build.h, LINK_THEME_TRACK) and the hook plays it from guest
+  memory with ADXT_StartMem2 (0x10C930) in place of ADXT_StartAfs.
+- Team Battle (mode 4 of 0x56250, 0x56150) takes the computer's team from 8-byte rows of three characters and a
+  used flag: 16 at 0x1A1CC0 (Extra's 13 at 0x1A1D48) for fights 1 to 4, 4 at 0x1A1DB8 (0x1A1DE0) for the last, the
+  row kept by fight at 0x3BAFD8. Rows 15 and 16, Extra's 12 and the last fight's 4th have Spawn where the GameCube's
+  rows have Link and the PS2's Heihachi (their other rows differ a little too). Each member is set by 0x53B40, and
+  from the team pick (return 0x5623C) Spawn's place is drawn from the guests and Spawn, kept for that fight and row
+  (`team_member_set`).
 - Practice's Command List and Show Move work for both (their move names and
   inputs from their own discs), and both come up as the computer's opponents in
-  Survival, in either outfit, Link's bombs and all.
+  Extra Survival's guest battles, in either outfit, Link's bombs and all.
 - Weapon Master's select (scene 26; 0xFA030 builds, 0xFA430 runs a frame) is
   a 5 x 4 grid of the table at 0x36C490 (character ID, outfit), its sprites in a
   pool of 64 slots sized for 20 cells. The guests stand in a sixth column beside
@@ -374,6 +409,35 @@ reaches one column further (sc2_hooks.c, `sprite_draw`).
 The game sizes its reads of root.olk from the directory listing of D:\. The
 runtime now lists an overridden file at its own size; before that, a guests file
 longer than the disc's root.olk read short and the game hung.
+
+## The final boss's form for each guest (2026-11-18, issue #90)
+
+Inferno takes a fighting style from the character it fights: 0x528E0 gives a form by that character (a table of IDs
+1-29) and the game loads /4 entry 7 + the form for the first fight, 23 + it for the second. Each version's program
+has a form for its own guest and 0 for the other two, and each disc the entries to match:
+
+| | Spawn | Link | Heihachi |
+| --- | --- | --- | --- |
+| form | 10 (Xbox) | 9 (GameCube, 0x800B5558) | 11 (PS2, 0x160264) |
+| /4 entries | 17, 33 | 16, 32 | 18, 34 |
+
+(The PS2 disc holds all three pairs; the GameCube's has Link's alone, the Xbox's Spawn's alone.) The port gave both
+guests Spawn's form, so Inferno fought them with the wrong style and the scene around the fight was Spawn's.
+
+A form is a pack of nine parts: a motion bank of two motions, 640 bytes naming them, a pack of one camera track,
+four empty parts, the sound bank every form of that fight has, and the style's sound bank. `tools/guests/forms.py`
+(and `guest/build.cpp`, the same bytes) puts Link's and Heihachi's in the guests' file at their own discs' places:
+the PS2's first three parts are the Xbox's bytes already, the GameCube's are turned around (checked against the 24
+forms both discs have, and against the PS2's copy of Link's), the shared sound bank is the Xbox's own from Spawn's
+form, and the style's bank is re-encoded like every other. `boss_form` (runtime/sc2_hooks.c) then answers 9 for
+Link and 11 for Heihachi when the file has the entries (`sc2_guest_boss_form`), and 10 as before with a file built
+earlier. Both guests' Arcade runs load their own form and play to their endings.
+
+Inferno's moves are another matter: the fight's second fighter (0x55010) takes its opponent's moves, except
+against the characters from elsewhere (0x55180: Spawn, Necrid, Inferno, Charade and the bonus fighters), whom it
+fights with Nightmare's (17). The GameCube's program names Link there (0x800B4A60) and the PS2's Heihachi
+(0x15F908). `second_fighter` and `bonus_fighter` (runtime/sc2_hooks.c) add both: Heihachi's Arcade run then loads
+Nightmare's moveset for the final fight.
 
 ## Their profile unlocks (2026-11-01)
 
@@ -447,3 +511,111 @@ against the Xbox's. For the shared characters, group 2: 0 of 394 facing the
 Xbox's way before, 394 of 394 after; groups 0 and 1 unchanged (840 of 840 in
 group 1; in group 0, 654 of 257,368 are reversed, as before). Guest cache
 version 3 rebuilds older files.
+
+## With the European Xbox disc (2026-11-14)
+
+The European disc (Europe, Australia) takes the guests too, from the same USA GameCube and PS2 discs. What it
+changes, from the bytes of both discs and both programs:
+
+- **/2 (menus, pictures, text): 585 entries to the US disc's 516.** 0-87 are the same; 88-91 hold the Arcade
+  endings' text in French, Italian, German and Spanish (each the English 87's 88 strings, the guests' at 77-84
+  as there) where the US disc has 88-94 empty; every entry from the US disc's 95 on is one lower (the guests'
+  places 84/85, 145/146, 177/178, 283/284, 344/345, 421/422, 469-473 are empty, as theirs are on the US disc). The
+  last 69 are the other languages' weapon names, profile texts and pictures. `guest/build.cpp`'s `Layout`
+  (and `tools/guests/roster.py`'s) maps the US numbers; the guest discs keep theirs.
+- **Large select-grid icons (/2/10 part 0): 154 to 148.** Six more come before the characters', so every
+  character's large icon is 6 higher (Spawn's 106 and 107); /2/9 is unchanged. The guests' are appended at 154
+  (`runtime/sc2_guest.cpp`, `kFirstNewLarge`).
+- **The program's tables are the same:** profiles, block starts, second-costume flags, what each mode allows,
+  the select grid (but for those icons), each character's cell, the items and the Arcade endings (their text
+  numbers index the chosen language's entry). The Art Gallery's picture numbers are each one lower, as /2's.
+- **/4 (characters)** has the same blocks; the movesets (slots 28-29) are a later build (July 2003 to the US
+  disc's June) and Link's and Heihachi's US movesets play in it.
+
+Each release's file is its own (`guests-root.olk`, `guests-root-europe.olk` on the Guest page). The program
+leaves out a file built from the other release's disc (`GuestFileMatches`: its /2 count) and plays without
+guests.
+
+## Their weapons on the Extra modes' weapon choice (2026-11-14)
+
+The weapon choice (after a character in the Extra modes) shows the chosen weapon alone, turning. Its drawing
+(0x47DB0, the shown weapon from 0x47FB0) places the weapon's parts with 0x84F40, by character: {count, pointer} at
+0x17D388 (PAL 0x181E68), each part a joint (u32), an offset and a rotation (3 floats each). The Xbox's table has
+none for 27 and 28, so the guests' weapons were drawn with their parts never placed and did not show (both discs,
+both guests). Each guest's own program has its row: Link's two parts at 0x802518CC on the GameCube (its table's row
+27), Heihachi's two at 0x490960 on the PS2 (row 28). `runtime/sc2_guest.cpp` (`kWeaponParts`) puts them in the
+table when the guests load. Fights did not need them.
+
+## Their weapons as items of their own (2026-11-15, issue #77)
+
+A weapon 2-11 is an item, and the game's 298 items are all taken: the guest slot's ten (228-237) are Spawn's, and
+Link and Heihachi took those, so Weapon Master's shops and the Museum's Weapon Gallery had Spawn's alone.
+
+- **Items.** Each guest has ten past the game's (Link 400-409, Heihachi 410-419; `runtime/sc2_guest_items.c`), had
+  or not, a bit each, in the 20 bits of the save nothing uses: the 76th byte of the packed items (0x3BB1F0: the save
+  field is 76 bytes, 75 hold the 300 two-bit states), the unlock counters' 16th byte (0x3BB34C, 22 bytes: no call
+  names counter 15) and a bit of each of the states of items 298 and 299. So they are saved, loaded and sent to the
+  other player online with the save. The save's fields are a table at 0x331C30 ({kind, size, count, address, ...}).
+  Weapons had through Spawn's before are not carried over: there is no bit left to say a save has been.
+- **The shop** is a choice of the map's Command Menu (Start). Its list (0xF5760, 12-byte rows of {item, price} from
+  the shop's table) gets each guest's weapon after the guest slot's. The shop's step (0xFAEC0) and its help line
+  (0xF7850) take only items below 0x116: the item they get (0xF5D20, 0xF5DB0) is the guest slot's standing in for
+  the guest's, and the calls they make with it are given the guest's back.
+- **The Weapon Gallery** (0xE01B0) lists a table of 19 rows, {name, character, first text}, copied into an object
+  with room for 19 and no more; a weapon's name is text first + weapon of /2/399 and its description 0xFD further.
+  The Xbox's texts hold all three guests' (Link from 217, Heihachi 229, Spawn 241). The list is the game's rows
+  with the guests' after Spawn's; the object holds 19 of them and moves along the list as the cursor passes its ends
+  (`runtime/sc2_guest_gallery.c`).
+- **Weapon Master's select**: the box (0xB81B0 from 0xFA408) is a column wider and the cells half a column left.
+
+## Their demonstrations and Link's outfits (2026-11-27, Discord reports)
+
+The Xbox's character -> weapon demonstration table (0x1A22B8, read by 0x56960) gives the guests -1, which the game
+counts as had: their demonstrations played in the Exhibition Theater from the start, and neither showed in the
+Collection History (items 0-87) nor was sold in a shop. Their own discs have them past Spawn's: the GameCube's item
+table (boot.dol at file offset 0x29BD50, rows {kind, 0, 0x500, picture} big-endian) has Link's profile 46, demonstration 47 and
+two outfits 48 and 49 (kind 4, the third and fourth costumes); the PS2's (SLUS_206.43 at file offset 0x2FF3C8) has Heihachi's
+profile 46 and demonstration 47 and no outfit.
+
+- **Items 420-423** (`runtime/sc2_guest_items.c`): Link's demonstration, Heihachi's, Link's two outfits. 0x56960
+  gives the demonstrations for 27 and 28, 0x56860 (the item a costume needs: the game's only the third) Link's
+  outfits for his costumes 2 and 3; records are built as the table's ({2 or 4, 0, 156 + ID, 0x500}).
+- **Kept in the save past its last field.** The save (0x8C630) zeroes its 16 KB, writes the field table's fields in
+  order (6648 bytes) and signs the whole buffer (0x8C740 checks it). The last field (0x346F08, 0x2A4 bytes) is written
+  by 0xC5220 and read by 0xC4770 through the table: after them two bytes, 0xA5 and the four bits, are written and
+  read, signed with the rest. A save made before has zeros there: none had. 0x565F0 (a new save) clears them.
+- **The shop**: after the row of Spawn's demonstration (47), at its price, in the order the GameCube has them; Spawn's
+  demonstration stands in for them in the shop's step and help line (0xF7B81), as the guest slot's weapons do.
+- **The Collection History** (0x580F0): 0x574F0(item, step) steps to the next had item round the list, 0x56630
+  counts the had ones, and the counter (0x28900 from 0x58353; the European program passes its format's text first)
+  printed item + 1, less 2 past 49, out of 86. The list is now the game's 0-87 (48 and 49 only with the guests'
+  profiles) with each guest's own after its profile; with both guests it has 92. The viewer loads /2/(297 + item)
+  (0x14A10 from 0x573DD; 296 on the European disc): the guests' own pictures are the guests' file's /2 entries after
+  the title pictures (`guest/build.cpp`, EXTRA_PICTURES: the GameCube's /2/344-346, the PS2's /2/344), or in a file
+  built before them (GUESTS_VERSION 7) their profiles' pictures.
+- Link's third and fourth costumes are now had as the other characters' third ones are: through the shop. The
+  in-game menu's Unlock everything gives all four.
+
+## The European disc's effect icons and the first data region (2026-11-15, issue #77)
+
+The European program shows each weapon's effects as icons on the Extra modes' weapon choice: a bit mask at +0x3C of
+the weapon's 0x40-byte record (0xFACD0 in that program), bit n the picture n of a bank of 31 that is the last part
+of /2/5, after the select screens' small icons. The game loads /2/5 into the first of its fixed data regions
+("SYSTEM_DATA", 0x14E000 bytes there; 0x140000 in the US program, whose /2/5 has no such bank). The European /2/5 is
+0x14B000 bytes and the guests' six small icons make it 0x152900, so its end was written over by the next region's
+contents and effect 27's picture was noise for every character. With the guests the European program's first region
+is 0x8000 longer and the next ("COMMON MOTION", 0x49000 to spare) starts that much later (`sc2_hooks.c`,
+`data_region`). The guests' file is unchanged.
+
+## The title screens
+
+The title screen (scene 5) shows one of three pictures, `/2/12`-`14` on every disc, chosen by the save's
+progress (a new save shows the first, the blue one; the weapons are the third). Each console has its own three:
+the same pictures with its own logo (the Xbox's red and gold, the GameCube's green, the PS2's blue) and copyright
+lines. The guests' file has the GameCube's (C8, `c8_texture`) and the PS2's (`Ps2Bank`) after the disc's `/2`
+entries (US 516-521, Europe 585-590: GameCube 12-14, then PS2 12-14; holes for a disc not given), each made the
+Xbox's 512 x 512 P8 bank, the same size as its own. As the game reads its picture, the runtime's read-source hook
+(`recomp_kernel_read_source_hook`, kernel_file.c) gives one of the consoles' offsets at random (`TitleSource`,
+sc2_guest.cpp). The game's choice of picture stays the game's. (Built by guest/build.cpp only; roster.py has not
+had it added.)
+

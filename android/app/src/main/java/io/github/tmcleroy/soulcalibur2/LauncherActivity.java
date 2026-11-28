@@ -38,7 +38,11 @@ public class LauncherActivity extends SDLActivity {
 
     private int nextSlot = 0;
     private volatile int result = 0;
+    private volatile String lastGameLog = null;
     private volatile String imported = "";
+    private volatile long importCopiedBytes = 0;
+    private volatile long importTotalBytes = 0;
+    private volatile String importErrorMessage = null;
     private String importFolder;
     private volatile String pendingInstall;
 
@@ -149,6 +153,7 @@ public class LauncherActivity extends SDLActivity {
         intent.putExtra(GameActivity.EXTRA_ARGUMENTS, arguments);
         intent.putExtra(GameActivity.EXTRA_FOLDER, folder);
         intent.putExtra(GameActivity.EXTRA_LOG, log);
+        lastGameLog = log;
         attachContentUriGrants(intent, arguments);
         result = STILL_RUNNING;
         runOnUiThread(() -> startActivityForResult(intent, REQUEST_GAME));
@@ -274,6 +279,9 @@ public class LauncherActivity extends SDLActivity {
     public void importFiles(String folder, boolean many) {
         importFolder = folder;
         imported = null;
+        importCopiedBytes = 0;
+        importTotalBytes = 0;
+        importErrorMessage = null;
         final Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
@@ -284,7 +292,8 @@ public class LauncherActivity extends SDLActivity {
             try {
                 startActivityForResult(intent, REQUEST_IMPORT);
             } catch (Exception e) {
-                Log.e("soulcalibur2", "could not open document picker: " + e);
+                Log.w("soulcalibur2", "could not open picker: " + e);
+                importErrorMessage = e.getMessage() != null ? e.getMessage() : e.toString();
                 imported = "";
             }
         });
@@ -293,6 +302,18 @@ public class LauncherActivity extends SDLActivity {
     // The chosen direct URI references, one per line ("" for none), or null while the player is choosing
     public String importResult() {
         return imported;
+    }
+
+    public long importCopied() {
+        return importCopiedBytes;
+    }
+
+    public long importTotal() {
+        return importTotalBytes;
+    }
+
+    public String importError() {
+        return importErrorMessage;
     }
 
     @Override
@@ -306,7 +327,11 @@ public class LauncherActivity extends SDLActivity {
                 openInstaller(new File(path));
             }
         } else if (requestCode == REQUEST_GAME) {
-            result = resultCode >= RESULT_FIRST_USER ? resultCode - RESULT_FIRST_USER : -1;
+            int exit = resultCode >= RESULT_FIRST_USER ? resultCode - RESULT_FIRST_USER : -1;
+            if (exit != 0 && logSaysNormalExit(lastGameLog)) {
+                exit = 0;
+            }
+            result = exit;
         } else if (requestCode == REQUEST_IMPORT) {
             final List<Uri> chosen = new ArrayList<>();
             final int flags = data != null ? data.getFlags() : 0;
@@ -360,47 +385,80 @@ public class LauncherActivity extends SDLActivity {
         try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r")) {
             if (pfd == null) {
                 Log.e("soulcalibur2", "cannot open file descriptor for " + uri);
-                showErrorToast("Cannot read the selected ISO file.");
+                importErrorMessage = "Cannot read the selected ISO file.";
+                showErrorToast(importErrorMessage);
                 return null;
             }
             long size = pfd.getStatSize();
             if (size == 0) {
                 Log.e("soulcalibur2", "selected file is empty: " + uri);
-                showErrorToast("The selected file is empty.");
+                importErrorMessage = "The selected file is empty.";
+                showErrorToast(importErrorMessage);
                 return null;
             }
         } catch (SecurityException e) {
             Log.e("soulcalibur2", "permission denied opening " + uri + ": " + e);
-            showErrorToast("Permission denied to read the selected ISO file.");
+            importErrorMessage = "Permission denied to read the selected ISO file.";
+            showErrorToast(importErrorMessage);
             return null;
         } catch (FileNotFoundException e) {
             Log.e("soulcalibur2", "file not found for " + uri + ": " + e);
-            showErrorToast("The selected ISO file could not be found.");
+            importErrorMessage = "The selected ISO file could not be found.";
+            showErrorToast(importErrorMessage);
             return null;
         } catch (Exception e) {
             Log.e("soulcalibur2", "failed to inspect " + uri + ": " + e);
-            showErrorToast("Failed to open the selected ISO file.");
+            importErrorMessage = "Failed to open the selected ISO file.";
+            showErrorToast(importErrorMessage);
             return null;
         }
 
         String name = null;
-        try (Cursor cursor = getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+        long total = 0;
+        try (Cursor cursor = getContentResolver().query(uri,
+                new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
                 name = cursor.getString(0);
+                if (!cursor.isNull(1)) {
+                    total = cursor.getLong(1);
+                }
             }
         } catch (Exception e) {
             Log.w("soulcalibur2", "no display name for " + uri + ": " + e);
         }
-        if (name == null || name.isEmpty()) {
-            name = uri.getLastPathSegment();
-        }
+        importCopiedBytes = 0;
+        importTotalBytes = total > 0 ? total : 0;
         if (name == null || name.isEmpty()) {
             name = "disc.iso";
         }
-        name = new File(name).getName();
+        name = new File(name).getName();  // (never a path)
         if (name.isEmpty()) {
             name = "disc.iso";
         }
         return uri.toString() + "#/" + name;
+    }
+
+    private static boolean logSaysNormalExit(String logPath) {
+        if (logPath == null || logPath.isEmpty()) {
+            return false;
+        }
+        File file = new File(logPath);
+        if (!file.isFile()) {
+            return false;
+        }
+        boolean normalExit = false;
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(new java.io.FileInputStream(file), java.nio.charset.StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.contains("recomp stop: ")) {
+                    normalExit = line.contains("kind=normal-exit") || line.contains("exit_code=0");
+                }
+            }
+        } catch (Exception e) {
+            Log.w("soulcalibur2", "could not read game log " + logPath + ": " + e);
+            return false;
+        }
+        return normalExit;
     }
 }

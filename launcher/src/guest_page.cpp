@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The Guest page: the other versions' guests beside Spawn. Link is built from the player's GameCube disc and
 // Heihachi from their PlayStation 2 disc (guest/build.h, build_guests_root), into one file in the player's folder
-// (guest/guests-root.olk) that the game reads in place of the Xbox disc's root.olk (--guests): they then stand
-// in the select grid's fifth column. The discs are only read (on Android, copied into the app's folder first: the
+// (guest/guests-root.olk, or guest/guests-root-europe.olk from the European Xbox disc, whose menus are numbered
+// otherwise) that the game reads in place of the Xbox disc's root.olk (--guests): they then stand in the select
+// grid's fifth column. The discs are only read (on Android, copied into the app's folder first: the
 // system's picker gives documents, not files).
 
 #include "guest_page.h"
@@ -47,7 +48,8 @@ struct Guest {
     const char *disc;       // what the disc is, for the page
 };
 const std::array<Guest, 2> kGuests = {{{"Link", "GameCube"}, {"Heihachi", "PlayStation 2"}}};
-constexpr const char *kBuilt = "guests-root.olk";   // what is built, in the player's folder
+// what is built, in the player's folder: one for each release's Xbox disc (guest/build.cpp, Layout)
+constexpr const char *kBuilt = "guests-root.olk", *kBuiltEurope = "guests-root-europe.olk";
 const char *disc_key(int guest) { return guest == 0 ? "gamecube" : "ps2"; }
 
 struct State {
@@ -56,9 +58,10 @@ struct State {
     int picked_for = 0;
     std::atomic<bool> dialog{false};
     std::atomic<bool> copying{false};
+    std::atomic<long long> copy_done{0}, copy_total{0};
     std::atomic<bool> building{false};
     std::atomic<int> done{0}, total{1};
-    std::string error;               // the last build's, or ""
+    std::string error;               // the last build's or copy's, or ""
     std::thread worker;
     ~State() {
         if (worker.joinable()) worker.join();   // (a build under way finishes before the launcher ends)
@@ -70,7 +73,9 @@ State &state() {
     return s;
 }
 
-std::filesystem::path built_file(const std::filesystem::path &folder) { return folder / "guest" / kBuilt; }
+std::filesystem::path built_file(const std::filesystem::path &folder, bool european) {
+    return folder / "guest" / (european ? kBuiltEurope : kBuilt);
+}
 
 bool is_file(const std::filesystem::path &path) {
     std::error_code error;
@@ -127,7 +132,7 @@ void start_build(const std::string &xbox, const std::string discs[2], const std:
             if (!ps2.empty()) p2 = std::make_unique<guest::DiscFile>(guest::open_ps2_root(ps2));
             guest::build_guests_root(x, gc.get(), p2.get(), output.u8string(), progress);
         } catch (const std::exception &e) {
-            error = e.what();
+            error = std::string("It could not be built: ") + e.what();
         }
         {
             std::lock_guard<std::mutex> guard(s.lock);
@@ -146,7 +151,7 @@ void take(launcher::PageContext &page, int guest, const std::string &path) {
 // The system's picker, and the disc chosen copied into `folder` by the app's activity (LauncherActivity.importFiles,
 // as the Game page has its disc copied): the copy's path, or "" (on a thread of the caller's: it waits for the player
 // and the copy)
-std::string import_disc(const std::filesystem::path &folder) {
+std::string import_disc(const std::filesystem::path &folder, std::string &error_out) {
     std::error_code error;
     std::filesystem::create_directories(folder, error);
     JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
@@ -156,12 +161,22 @@ std::string import_disc(const std::filesystem::path &folder) {
     jclass activity_class = env->GetObjectClass(activity);
     jmethodID import = env->GetMethodID(activity_class, "importFiles", "(Ljava/lang/String;Z)V");
     jmethodID result = env->GetMethodID(activity_class, "importResult", "()Ljava/lang/String;");
+    jmethodID copied = env->GetMethodID(activity_class, "importCopied", "()J");
+    jmethodID total = env->GetMethodID(activity_class, "importTotal", "()J");
+    jmethodID import_error = env->GetMethodID(activity_class, "importError", "()Ljava/lang/String;");
+    if (env->ExceptionCheck()) env->ExceptionClear();
     if (import && result) {
         jstring folder_text = env->NewStringUTF(folder.string().c_str());
         env->CallVoidMethod(activity, import, folder_text, static_cast<jboolean>(false));
         env->DeleteLocalRef(folder_text);
+        State &st = state();
         for (;;) {
             SDL_Delay(100);
+            if (copied && total) {
+                st.copy_done = static_cast<long long>(env->CallLongMethod(activity, copied));
+                st.copy_total = static_cast<long long>(env->CallLongMethod(activity, total));
+                if (env->ExceptionCheck()) env->ExceptionClear();
+            }
             jstring text = static_cast<jstring>(env->CallObjectMethod(activity, result));
             if (env->ExceptionCheck()) {
                 env->ExceptionClear();
@@ -173,6 +188,17 @@ std::string import_disc(const std::filesystem::path &folder) {
             std::getline(lines, path);
             env->ReleaseStringUTFChars(text, chars);
             env->DeleteLocalRef(text);
+            if (path.empty() && import_error) {
+                jstring err = static_cast<jstring>(env->CallObjectMethod(activity, import_error));
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                } else if (err) {
+                    const char *err_chars = env->GetStringUTFChars(err, nullptr);
+                    if (err_chars && err_chars[0]) error_out = err_chars;
+                    env->ReleaseStringUTFChars(err, err_chars);
+                    env->DeleteLocalRef(err);
+                }
+            }
             break;
         }
     }
@@ -187,16 +213,28 @@ void choose_disc(launcher::PageContext &page, int guest) {
     State &s = state();
     s.dialog = true;
     s.picked_for = guest;
+    {
+        std::lock_guard<std::mutex> guard(s.lock);
+        s.error.clear();
+    }
 #ifdef __ANDROID__
+    s.copy_done = 0;
+    s.copy_total = 0;
+    s.copying = false;
     std::thread([folder = page.folder / "guest" / "discs"] {
-        const std::string path = import_disc(folder);
+        std::string copy_error;
+        const std::string path = import_disc(folder, copy_error);
         State &st = state();
-        if (!path.empty()) {
+        {
             std::lock_guard<std::mutex> guard(st.lock);
-            st.picked = path;
+            if (!path.empty()) st.picked = path;
+            else if (!copy_error.empty()) st.error = "Could not open the disc: " + copy_error;
         }
         st.copying = false;
         st.dialog = false;
+        SDL_Event event{};
+        event.type = SDL_EVENT_USER;
+        SDL_PushEvent(&event);
     }).detach();
     return;
 #endif
@@ -234,7 +272,9 @@ void GuestPage(launcher::PageContext &page) {
                     page.width);
 
     const std::string game_file = page.prefs.get("game", "disc");
-    const bool built = is_file(built_file(page.folder));
+    const bool european = IsEuropeanDisc(game_file);
+    const std::filesystem::path output = built_file(page.folder, european);
+    const bool built = is_file(output);
     std::string discs[2];
     for (int g = 0; g < 2; ++g) discs[g] = page.prefs.get("guest", disc_key(g));
 
@@ -261,37 +301,44 @@ void GuestPage(launcher::PageContext &page) {
     std::string status;
     {
         std::lock_guard<std::mutex> guard(s.lock);
-        if (s.copying) status = "Copying the disc you chose into the app's folder…";
-        else if (s.building) status = "Converting…";
-        else if (!s.error.empty()) status = "It could not be built: " + s.error;
-        else if (built && guest::guests_version(built_file(page.folder).u8string()) != guest::GUESTS_VERSION)
+        if (s.copying) {
+            const long long done = s.copy_done, total = s.copy_total;
+            if (total > 0) {
+                status = "Copying the disc into the app's folder… (" +
+                         std::to_string(done / (1024 * 1024)) + " / " +
+                         std::to_string(total / (1024 * 1024)) + " MB)";
+            } else if (done > 0) {
+                status = "Copying the disc into the app's folder… (" +
+                         std::to_string(done / (1024 * 1024)) + " MB)";
+            } else {
+                status = "Waiting for the file picker…";
+            }
+        } else if (s.building) status = "Converting…";
+        else if (!s.error.empty()) status = s.error;
+        else if (built && guest::guests_version(output.u8string()) != guest::GUESTS_VERSION)
             status = "Built by an earlier release: press Rebuild. Until then the guests may lack what this release "
                      "adds, and online play needs both players' guests built by the same release.";
         else if (built) status = "Built from your discs: the guests stand in the select grid's right-hand column. "
                                  "Rebuild after changing discs.";
         else status = "Not built yet.";
     }
-    /* (the guests are made from the US disc's root.olk: the European one's menus and their pictures and text are
-       laid out otherwise, 585 entries in /2 to the US disc's 516, which the builder doesn't know yet) */
-    const bool european = IsEuropeanDisc(game_file);
-    const bool can_build = (!discs[0].empty() || !discs[1].empty()) && !game_file.empty() && !european &&
-                           !s.building && !page.playing;
+    const bool can_build = (!discs[0].empty() || !discs[1].empty()) && !game_file.empty() && !s.building &&
+                           !page.playing;
     row(page.width, "The guests", status.c_str(), 130, 36, [&] {
         if (s.building) {
             ui::progress_bar(ImGui::GetID("guest_progress"), float(s.done) / float(std::max(1, int(s.total))), px(130),
                              px(8));
+        } else if (s.copying && s.copy_total > 0) {
+            ui::progress_bar(ImGui::GetID("guest_copy_progress"),
+                             float(double(s.copy_done) / double(s.copy_total)), px(130), px(8));
         } else if (ui::button(built ? "Rebuild##guests" : "Build##guests", Kind::Primary, 130.0f, can_build)) {
-            start_build(xbox_source(game_file), discs, built_file(page.folder));
+            start_build(xbox_source(game_file), discs, output);
         }
     });
     card.end();
     if (game_file.empty()) {
         ui::gap(10);
         ui::text("Choose your Xbox disc on the Game page first.", ui::Font::Regular, ui::size::kDetail, p.secondary);
-    } else if (european) {
-        ui::gap(10);
-        ui::text("The guests come with the US Xbox disc only, for now: the European disc's menus are laid out "
-                 "differently.", ui::Font::Regular, ui::size::kDetail, p.secondary);
     }
 }
 
@@ -305,8 +352,18 @@ bool GuestBusy() {
 
 launcher::Notice GuestNotice(const std::filesystem::path &folder) {
     if (state().building || state().copying) return {};
-    const std::filesystem::path file = built_file(folder);
-    if (!is_file(file) || guest::guests_version(file.u8string()) == guest::GUESTS_VERSION) return {};
+    // (the file for the Xbox disc chosen, which the game reads: one left from the other release's disc, chosen before,
+    // is not asked for again once this one is rebuilt; with no disc chosen yet, either)
+    recomp::Ini prefs(folder / "launcher.ini");
+    prefs.load();
+    const std::string game_file = prefs.get("game", "disc");
+    bool earlier = false;
+    for (bool european : {false, true}) {
+        if (!game_file.empty() && european != IsEuropeanDisc(game_file)) continue;
+        const std::filesystem::path file = built_file(folder, european);
+        earlier = earlier || (is_file(file) && guest::guests_version(file.u8string()) != guest::GUESTS_VERSION);
+    }
+    if (!earlier) return {};
     return {"REBUILD NEEDED", "Rebuild the guests",
             "Link and Heihachi were built by an earlier release. Rebuild them on the Guest page to get this release's "
             "fixes; online play also needs both players' guests built by the same release.",
@@ -314,7 +371,7 @@ launcher::Notice GuestNotice(const std::filesystem::path &folder) {
 }
 
 std::vector<std::string> GuestArguments(const std::filesystem::path &folder, const std::string &game_file) {
-    const std::filesystem::path file = built_file(folder);
-    if (!is_file(file) || IsEuropeanDisc(game_file)) return {};
+    const std::filesystem::path file = built_file(folder, IsEuropeanDisc(game_file));
+    if (!is_file(file)) return {};
     return {"--guests", file.u8string()};
 }

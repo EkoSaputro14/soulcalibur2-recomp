@@ -23,7 +23,9 @@
                        --net-name NAME --net-delay FRAMES --net-list --net-service URL|off
                      --net-invite TO:FROM --net-invite-name NAME (a player in the launcher's waiting room invited)
      --list-features   prints the features for the launcher and ends
-     --menu-shot PRESENT:KEYS:FILE.bmp  tests the in-game menu (sc2_menu.h) */
+     --menu-shot PRESENT:KEYS:FILE.bmp  tests the in-game menu (sc2_menu.h)
+     --export-pictures PRESENT[:FOLDER]  at that Swap, the menu's Export pictures (to FOLDER, or the pictures
+                       folder beside settings.ini), and the game ends (sc2_pictures.h) */
 #include "host_diagnostics.h"
 #include "d3d8_adapter.h"
 #include "dsound_api_adapter.h"
@@ -42,8 +44,10 @@
 #include "sc2_version.h"
 #include "sc2_xbe.h"
 #include "sc2_fighter.h"
+#include "../recomp-common/folders.h"
 #include "../recomp-common/launcher/src/online.h"
 #include "sc2_online.h"
+#include "sc2_pictures.h"
 #include "input_keyboard_win32.h"
 #include "sc2_state.h"
 
@@ -243,9 +247,64 @@ static unsigned netEndedShown;
    the same code while its game plays on (when they come, it starts over for the match, as hosting from the menu
    does); a joining player whose connection was lost starts again joining the same match (--net-again). */
 static bool netAgain;          // (--net-again: this copy is one started again to come back)
+static bool startedOver;       // (--started-over: this copy is one started in place of another, sc2_dashboard)
 static bool netFresh;          // (--net-fresh: this copy is the one started over for the match: it takes them in)
 static bool netWaitingReturn;  // (hosting again, for the other player to come back)
 [[noreturn]] static void rejoin();
+/* The game leaves for the Xbox Dashboard (XLaunchNewImage with no program, program_manual.c): the one case is its
+   "game data is unusable: delete it?" (a save it cannot read, another release's: the European program with the US
+   disc's save, issue #77), where the player would delete the save in the Dashboard and start the game again. There
+   is no Dashboard: the save is set aside (kept, in "saves set aside" in the storage folder) and the game starts
+   over, as it would after. The folder is marked here and the saves moved as the new copy starts, before it opens
+   them (this copy still holds them). */
+[[noreturn]] static void startAgain(std::vector<std::string> args);
+static std::vector<std::string> argsAgain();
+static std::string dashboardStorage;
+static const char *const kSetAsideMark = "set-saves-aside";
+
+extern "C" void sc2_dashboard(void)
+{
+    if (dashboardStorage.empty() || netplay) return;   // (nowhere of its own to set them aside in: the caller stops)
+    std::error_code error;
+    const std::filesystem::path mark = std::filesystem::u8path(dashboardStorage) / kSetAsideMark;
+    if (std::FILE *file = std::fopen(mark.u8string().c_str(), "wb")) std::fclose(file);
+    else return;
+    std::fprintf(stderr, "recomp sc2: the game asks for the Dashboard to delete its save: set aside, starting over\n");
+    std::vector<std::string> args = argsAgain();
+    args.push_back("--started-over");
+    startAgain(args);
+}
+
+/* A storage folder marked by sc2_dashboard: each saved game in it (partition1/UDATA/<title>/<save>/) moved to
+   "saves set aside/<n>/<title>/<save>" */
+static void setSavesAside(const std::filesystem::path &storage)
+{
+    std::error_code error;
+    const std::filesystem::path mark = storage / kSetAsideMark;
+    if (!std::filesystem::exists(mark, error)) return;
+    std::filesystem::remove(mark, error);
+    const std::filesystem::path aside = storage / "saves set aside";
+    std::filesystem::path into;
+    for (int n = 1; n < 1000; ++n) {
+        into = aside / std::to_string(n);
+        if (!std::filesystem::exists(into, error)) break;
+    }
+    unsigned moved = 0;
+    for (const auto &title : std::filesystem::directory_iterator(storage / "partition1" / "UDATA", error)) {
+        if (!title.is_directory(error)) continue;
+        std::vector<std::filesystem::path> saves;
+        for (const auto &save : std::filesystem::directory_iterator(title.path(), error))
+            if (save.is_directory(error)) saves.push_back(save.path());
+        for (const std::filesystem::path &save : saves) {
+            const std::filesystem::path to = into / title.path().filename() / save.filename();
+            std::filesystem::create_directories(to.parent_path(), error);
+            std::filesystem::rename(save, to, error);
+            if (!error) ++moved;
+        }
+    }
+    std::fprintf(stderr, "recomp sc2: %u saved game(s) set aside in %s\n", moved, into.u8string().c_str());
+}
+
 static void hostAgain(const std::string &code, const std::string &secret);
 [[noreturn]] static void startAgain(std::vector<std::string> args);
 static std::vector<std::string> argsAgain();
@@ -536,6 +595,18 @@ void OnlineHost()
     std::fprintf(stderr, "online: hosting from the menu\n");
 }
 
+void StartGameAgain()
+{
+    if (netplay) {
+        netplay->Leave(); // (hosting: the code stops working, as Stop hosting does)
+        netplay.reset();
+    }
+    std::fprintf(stderr, "recomp sc2: the game starts again (Reset game)\n");
+    std::vector<std::string> args = argsAgain();
+    args.push_back("--started-over"); // (on Windows this copy may still hold the save journal as the new one opens it)
+    startAgain(args);
+}
+
 void OnlineJoin(const std::string &match)
 {
     std::vector<std::string> args = argsAgain();
@@ -798,7 +869,7 @@ static std::vector<std::string> argsAgain()
         const std::string &arg = runnerArgs[i];
         if (arg == "--menu-shot") { ++i; continue; } // (a test's menu picture: once)
         if (arg == "--net-renew") { i += 2; continue; }
-        if (arg == "--net-again" || arg == "--net-fresh") continue;
+        if (arg == "--net-again" || arg == "--net-fresh" || arg == "--started-over") continue;
         if (arg == "--net-invite" || arg == "--net-invite-name") { ++i; continue; } // (they have the match's code)
         if (arg == "--host") {
             if (i + 1 < runnerArgs.size() && std::isdigit(static_cast<unsigned char>(runnerArgs[i + 1][0]))) ++i;
@@ -948,14 +1019,20 @@ static bool sampleInput(std::uint32_t port, RecompInputGamepad *gamepad)
     }
     if (netEndedShown && port == 0u) endedOverlay();
     /* Test aids (docs/bring-up.md, "Test runs"): SC2_TEST_ITEMS=FIRST-LAST owns those items (0x3BB368) at the
-       title; SC2_TEST_KO=1 empties player 2's health every 240 reads of a fight. */
+       title; SC2_TEST_KO=1 empties player 2's health every 240 reads of a fight (SC2_TEST_KO=1:N up to the Nth fight of a
+       run that counts them, [0x398B30], so the run then ends on a loss and its results show). */
     if (const char *items = std::getenv("SC2_TEST_ITEMS"))
         if (port == 0u && *recomp_memory_u32(0x398700u) == 5u) {
             unsigned first = 0, last = 0;
-            if (std::sscanf(items, "%u-%u", &first, &last) == 2 && last < 0x116u)
+            if (std::sscanf(items, "%u-%u", &first, &last) == 2 && last < 0x12cu)
                 std::memset(recomp_memory(0x3bb368u + first, last - first + 1u), 3, last - first + 1u);
+            if (std::strchr(items, 'g')) sc2_guest_items_all();   /* (FIRST-LASTg: the guests' own items too) */
         }
-    if (port == 0u && std::getenv("SC2_TEST_KO") && *recomp_memory_u32(0x398700u) == 7u) {
+    const char *test_ko = std::getenv("SC2_TEST_KO");
+    unsigned ko_until = 0;
+    if (test_ko && std::strchr(test_ko, ':')) ko_until = static_cast<unsigned>(std::atoi(std::strchr(test_ko, ':') + 1));
+    if (port == 0u && test_ko && *recomp_memory_u32(0x398700u) == 7u &&
+        (ko_until == 0u || *recomp_memory_u32(0x398b30u) <= ko_until)) {
         static std::uint64_t polls;
         if (++polls % 240u == 0u) {
             const float zero = 0.0f;
@@ -989,6 +1066,50 @@ static bool sampleInput(std::uint32_t port, RecompInputGamepad *gamepad)
         startHeld = start;
     }
     return sc2::TrainingPad(0u, gamepad, sampled);
+}
+
+#if !defined(__ANDROID__)
+/* Same user folder the launcher uses (recomp-common/folders.h), so running the game directly shares saves and
+   settings with the launcher without writing anything beside a disc image. */
+static std::filesystem::path defaultPlayerFolder()
+{
+    const std::string name = recomp::FolderName("Soulcalibur II");
+    if (const char *base = SDL_GetBasePath(); base != nullptr && *base) {
+        const std::filesystem::path portable = recomp::PortableFolder(std::filesystem::u8path(base));
+        if (!portable.empty()) return portable / std::filesystem::u8path(name);
+    }
+    if (char *pref = SDL_GetPrefPath("", name.c_str()); pref != nullptr) {
+        const std::filesystem::path folder = std::filesystem::u8path(pref);
+        SDL_free(pref);
+        return folder;
+    }
+    return {};
+}
+#endif
+
+static void printUsage(std::ostream &out, const char *argv0)
+{
+    std::string program = "soulcalibur2";
+    if (argv0 != nullptr && *argv0) {
+        const std::string name = std::filesystem::u8path(argv0).filename().u8string();
+        if (!name.empty()) program = name;
+    }
+    out << "usage: " << program << " [--disc <image> | --xbe <Default.xbe> [--disc-root <dir>]] [options]\n\n"
+        << "  --disc <image>           Xbox disc image (.iso); uses the user saves folder if --storage is omitted\n"
+        << "  --xbe <Default.xbe>      extracted disc's Default.xbe (--disc-root defaults to its folder)\n"
+        << "  --storage <dir>          saves folder (default: Soulcalibur II/saves for --disc or launcher setup)\n"
+        << "  --settings <file>        settings.ini (default: Soulcalibur II/settings.ini if present)\n"
+        << "  --fullscreen             start full screen\n"
+        << "  --widescreen             start in 16:9 widescreen\n"
+        << "  --mute                   start muted\n"
+        << "  --free-camera            enable free camera (` or right-stick click)\n"
+        << "  --guests <root.olk>      built Link and Heihachi file\n"
+        << "  --disc-file <name>=<file>  override a disc file\n"
+        << "  --host [port]            host an online match\n"
+        << "  --join <code|addr[:port]>  join an online match\n"
+        << "  --list-features          print available features and exit\n\n"
+        << "With no --disc or --xbe, " << program << " uses the disc last chosen in the launcher.\n"
+        << "You can also run soulcalibur2-launcher --play to launch straight into the game with all launcher settings.\n";
 }
 
 int main(int argc, char **argv)
@@ -1026,7 +1147,7 @@ int main(int argc, char **argv)
     }
     recomp_install_host_diagnostics();
     recomp_d3d_frame_breakdown = recomp_kernel_thread_times;
-    std::string xbePath, discRoot, expectStop, milestoneLog, settingsPath, storageRoot, discImage, menuShot;
+    std::string xbePath, discRoot, expectStop, milestoneLog, settingsPath, storageRoot, discImage, menuShot, exportPictures;
     std::vector<std::string> discFiles;
     std::string guestLink, guestHeihachi, guests;
     sc2::Netplay::Settings netSettings;
@@ -1034,6 +1155,10 @@ int main(int argc, char **argv)
     recomp_input_pulse_source_init(&inputPulses, recomp_input_host_sample, 0u);
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
+        if (argument == "--help" || argument == "-h") {
+            printUsage(std::cout, argc > 0 ? argv[0] : nullptr);
+            return 0;
+        }
         if (argument == "--input-script-only") {
             scriptedInputOnly = true;
             inputPulses.base = nullptr;
@@ -1085,6 +1210,7 @@ int main(int argc, char **argv)
             continue;
         }
         if (argument == "--net-again") { netAgain = true; continue; }
+        if (argument == "--started-over") { startedOver = true; continue; }
         if (argument == "--net-fresh") { netFresh = true; continue; }
         if (argument == "--net-invite" && i + 1 < argc) {
             const std::string value = argv[++i];
@@ -1185,19 +1311,11 @@ int main(int argc, char **argv)
             continue;
         }
         if ((argument != "--xbe" && argument != "--disc-root" && argument != "--settings" &&
-             argument != "--disc" && argument != "--menu-shot" &&
+             argument != "--disc" && argument != "--menu-shot" && argument != "--export-pictures" &&
              argument != "--storage" && argument != "--disc-file" && argument != "--guest-link" &&
              argument != "--guest-heihachi" && argument != "--guests" &&
              argument != "--expect-stop" && argument != "--milestone-log") || i + 1 >= argc) {
-            std::cerr << "usage: recomp_program_runner (--disc <image> | --xbe <path> [--disc-root <path>])"
-                " [--settings <settings.ini>] [--storage <dir>] [--disc-file <name>=<file>] [--fullscreen] [--widescreen] [--mute] [--free-camera]"
-                " [--list-features]"
-                " [--expect-stop <id>] [--milestone-log <path>]"
-                " [--input-start-pulse-at <poll>] [--input-a-pulse-at <poll>]"
-                " [--input-buttons-pulse-at <poll> <decimal-mask>]"
-                " [--input-analog-pulse-at <poll> <button-index>]"
-                " [--input-analog-pulse-every <first-poll> <period> <last-poll> <button-index>]"
-                " [--input-script-only] [--skip-intro]\n";
+            printUsage(std::cerr, argc > 0 ? argv[0] : nullptr);
             return 64;
         }
         const std::string value = argv[++i];
@@ -1206,6 +1324,7 @@ int main(int argc, char **argv)
         else if (argument == "--settings") settingsPath = value;
         else if (argument == "--disc") discImage = value;
         else if (argument == "--menu-shot") menuShot = value;
+        else if (argument == "--export-pictures") exportPictures = value;
         else if (argument == "--storage") storageRoot = value;
         else if (argument == "--disc-file") discFiles.push_back(value);
         else if (argument == "--guest-link") guestLink = value;
@@ -1214,10 +1333,47 @@ int main(int argc, char **argv)
         else if (argument == "--expect-stop") expectStop = value;
         else milestoneLog = value;
     }
+#if !defined(__ANDROID__)
+    const std::filesystem::path playerDir = defaultPlayerFolder();
+    bool discFromLauncher = false;
+    if (xbePath.empty() && discImage.empty() && !playerDir.empty()) {
+        recomp::Ini launcher((playerDir / "launcher.ini").u8string());
+        launcher.load();
+        const std::string savedDisc = launcher.get("game", "disc");
+        std::error_code ec;
+        if (!savedDisc.empty() && std::filesystem::is_regular_file(std::filesystem::u8path(savedDisc), ec)) {
+            std::string ext = std::filesystem::u8path(savedDisc).extension().u8string();
+            for (char &c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ext == ".xbe") xbePath = savedDisc;
+            else discImage = savedDisc;
+            discFromLauncher = true;
+        }
+    }
+#endif
     if (xbePath.empty() == discImage.empty()) {
-        std::cerr << "recomp runner: give --disc or --xbe\n";
+        std::cerr << "soulcalibur2: "
+                  << (xbePath.empty()
+                          ? "no disc image or Default.xbe given.\n"
+                            "Pass --disc <image.iso> or --xbe <Default.xbe>, or open soulcalibur2-launcher once to choose your game.\n"
+                            "Run with --help for options.\n"
+                          : "give --disc or --xbe, not both.\n");
         return 64;
     }
+#if !defined(__ANDROID__)
+    if ((!discImage.empty() || discFromLauncher) && storageRoot.empty() && !playerDir.empty()) {
+        const std::filesystem::path savesDir = playerDir / "saves";
+        std::error_code ec;
+        std::filesystem::create_directories(savesDir, ec);
+        storageRoot = savesDir.u8string();
+    }
+    if (settingsPath.empty() && !playerDir.empty()) {
+        const std::filesystem::path defaultSettings = playerDir / "settings.ini";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(defaultSettings, ec)) {
+            settingsPath = defaultSettings.u8string();
+        }
+    }
+#endif
     if (!discImage.empty() && storageRoot.empty()) {
         std::cerr << "recomp runner: --disc needs --storage (nothing is written beside an image)\n";
         return 64;
@@ -1240,6 +1396,7 @@ int main(int argc, char **argv)
         sc2::TrainingState().no_damage[1] = settings.no_damage[1];
         sc2::TrainingState().one_hit = settings.one_hit;
         sc2::TrainingState().fps_counter = settings.fps_counter;
+        sc2_full_height = settings.full_height;
         sc2::OnlineDisplay() = {settings.online_ping, settings.online_delay, settings.online_hide_names};
         /* (kernel_config.c: XC_LANGUAGE; the European program's alone, the US disc having English only) */
         if (SC2_PAL && std::getenv("RECOMP_XBOX_LANGUAGE") == nullptr)
@@ -1252,6 +1409,7 @@ int main(int argc, char **argv)
         sc2::ApplyTextures({}, false, false);
     }
     sc2::InstallMenu(settingsPath, menuShot);
+    if (!exportPictures.empty()) sc2::ExportPicturesAt(exportPictures);
     sc2::SetShader(shader);
     /* A disc image: its Default.xbe is read out of it, and the D: drive is
        served from it (disc_image.h). */
@@ -1325,6 +1483,8 @@ int main(int argc, char **argv)
     }
     recomp_disc_root_path = discRoot.c_str();
     if (!storageRoot.empty()) recomp_storage_root_path = storageRoot.c_str();
+    /* (a guests' file built from the other release's disc is left out: the game reads its menus by this disc's numbers) */
+    if (!guests.empty() && !sc2::GuestFileMatches(guests.c_str())) guests.clear();
     if (!guests.empty()) discFiles.push_back("root.olk=" + guests);
     else if (!guestLink.empty()) discFiles.push_back("root.olk=" + guestLink);
     else if (!guestHeihachi.empty()) discFiles.push_back("root.olk=" + guestHeihachi);
@@ -1338,6 +1498,7 @@ int main(int argc, char **argv)
             std::cerr << "recomp runner: --disc-file " << file << " is not NAME=FILE of a readable file\n";
             return 64;
         }
+        if (name == "root.olk") sc2::SetPicturesRootOlk(host);   /* (the gallery's pictures are read from it) */
     }
     std::string matchStorage;
     {
@@ -1423,6 +1584,11 @@ int main(int argc, char **argv)
             sc2_net_seeded = 1;
         }
     }
+    /* (a save the game asked to have deleted, sc2_dashboard: set aside before it is opened) */
+    if (!storageRoot.empty()) {
+        if (!netplay) dashboardStorage = storageRoot;
+        setSavesAside(std::filesystem::u8path(storageRoot));
+    }
     const auto saveInitialize = [&] {
         return storageRoot.empty() ? recomp_save_initialize(recomp_disc_root_path)
                                    : recomp_save_initialize_storage(recomp_storage_root_path);
@@ -1430,7 +1596,7 @@ int main(int argc, char **argv)
     bool saveReady = saveInitialize();
     /* (a copy started over or again for online play: on Windows the copy before it is still ending as this one
        starts, its hold on the save journal (opened for itself alone) with it, so this one asks again a while) */
-    for (int tries = 0; !saveReady && (netFresh || netAgain) && tries < 100; ++tries) {
+    for (int tries = 0; !saveReady && (netFresh || netAgain || startedOver) && tries < 100; ++tries) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         saveReady = saveInitialize();
         if (saveReady) std::fprintf(stderr, "online: the save journal opened after %d ms\n", (tries + 1) * 100);

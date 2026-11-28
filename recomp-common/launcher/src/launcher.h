@@ -8,6 +8,7 @@
 // compile definitions set by launcher.cmake: LAUNCHER_GAME_NAME, LAUNCHER_GAME_EXE, LAUNCHER_APP_ID,
 // LAUNCHER_HOME_ENV, LAUNCHER_DISCLAIMER.
 #pragma once
+#define RECOMP_LAUNCHER_SPECTATORS 1
 
 #include <SDL3/SDL.h>
 
@@ -83,6 +84,14 @@ struct Online {
     // Arcade while waiting: when the player switches it on ([online] arcade), Host adds `arcade_argument`, and the
     // host plays the game alone until the other player comes, who joins the game as it is. nullptr: no such switch.
     const char *arcade_argument = nullptr; // "--net-arcade"
+    // Input delay: the host's choice of frames each player's controls wait ([online] delay, 0 to 8, under Host), which
+    // Host and Invite add as `delay_argument N` when the player has chosen one (the game's own default otherwise); the
+    // game tells the one joining. nullptr: no such choice.
+    const char *delay_argument = nullptr; // "--net-delay"
+    // ... or each player's own (delay_own): Join adds it too, and the row says so (the game tells the others its own)
+    bool delay_own = false;
+    // The delay the row shows, and Host, Invite and Join add, until the player chooses one (the game's own default)
+    int delay_default = 2;
     // Inviting a player from the waiting room (Collection::room): Host with `invite_argument THEIRS:MINE` (the two
     // players' ids) and `invite_name_argument NAME` (theirs), and the player's own name with `name_argument`; the match
     // isn't listed. nullptr: no Invite.
@@ -97,6 +106,21 @@ struct Online {
     // The game's id as the online service knows it (the invitations a game hosts say it), for a launcher of one game:
     // its game in the waiting room. A collection's games have theirs (CollectionGame::id).
     const char *game = nullptr;
+    const char *watch_argument = nullptr; // watch a running match by code
+    const char *spectators_argument = nullptr; // host opt-in to spectators
+    // Whether Allow spectators is on until the player switches it ([online] spectators)
+    bool spectators_default = false;
+};
+
+// The player's own shader presets (own_shaders.h): the choice of a feature's (a Shader feature's "Your own") that draws
+// through a .slangp preset the player put in the shared shaders folder, shaders/ in the launcher's own folder. The
+// launcher makes that folder when it starts and tells the games it starts where it is (RECOMP_SHADERS). Under the
+// feature's row: Your own preset, a list of every preset found there (in its folders too), built anew as the folder
+// changes, whose choice is kept by name in each game's settings.ini ([shader] own) and chooses `choice` too; and the
+// folder's row, with its path and Open shaders folder (not on Android, where the row says why). nullptr: none.
+struct OwnShaders {
+    const char *feature = nullptr; // "shader"
+    int choice = 0;                // its choice that draws through the player's own ("Your own")
 };
 
 struct InfoRow {
@@ -153,6 +177,12 @@ struct Description {
     bool online_page = false;
     // The port's own pages after Game (and Online), before Features, rather than first
     bool own_pages_after_game = false;
+    // A link to where the players talk (a Discord server, say), as Collection::community_url has it: at the top of
+    // the Online page (online_page), else on the Game page under Play. nullptr: none.
+    const char *community_url = nullptr;
+    const char *community_title = "";
+    const char *community_detail = "";
+    const char *community_button = "Open";
     // Optional: the Game page's notice (Notice above), asked each time the page is drawn, with the player's folder
     std::function<Notice(const std::filesystem::path &folder)> notice;
     // false: no Game page (and no game file, check or Display card): the port's pages have Play
@@ -175,14 +205,33 @@ struct Description {
     const char *file_not_set_up = "";         // what --play says when none is chosen
     SDL_DialogFileFilter file_filter = {"Game file", "*"};
     const char *file_key = "file";            // its key in launcher.ini, under [game]
+    // Android: the game file needs files beside it (a disc image's .cue and its tracks), so the system's picker takes
+    // several, all copied into the app's folder; the game file is the first of them with an extension file_filter
+    // names (elsewhere the file is read where it is, beside its own)
+    bool file_many = false;
     std::function<FileCheck(const std::string &path)> check;
     bool check_on_thread = false;             // for a check that reads a large file
     // Optional: whether a feature is offered with the game file chosen (one that only some releases of the game
     // have, say); false leaves it off the Features page (and a collection's game page). `file` is the chosen file
     // once its check found it good, else "". Called while drawing: keep it quick (remember what `check` found).
     std::function<bool(const std::string &feature, const std::string &file)> feature_shown;
+    // Optional: whether one choice of a feature's is offered (by its number; 0, off, always is): one that needs
+    // something the player may not have, as feature_shown, but for a choice; given the game's file as feature_shown
+    // is, and the game's own folder (its settings, saves...). False leaves it out of the feature's dropdown, unless it
+    // is the one chosen now. Called while drawing: keep it quick.
+    std::function<bool(const std::string &feature, int choice, const std::string &file, const std::filesystem::path &folder)> choice_shown;
+    // Optional: the player's own shader presets, under the feature that uses them (OwnShaders above; a collection's
+    // are its first game's)
+    OwnShaders own_shaders;
     // Optional: a game file near the program (a build inside the source tree), or ""
     std::function<std::string(const std::filesystem::path &program_folder)> find_nearby;
+    // Optional: where in the folder the download was unpacked to (recomp::InstallFolder, folders.h) this game's
+    // file may be: looked for when the launcher opens and the game has no file chosen, or the one it remembers is
+    // not usable. A release's `roms` folder, say, whose zips are a game's set. Tried in turn with `check`, as
+    // `candidates` are in a folder the player chose; the first that is usable becomes the game's file, unless the
+    // player chose one meanwhile. Read only. On a thread, once for each game that has none: a port that reads the
+    // whole folder should keep what it found.
+    std::function<std::vector<std::filesystem::path>(const std::filesystem::path &install_folder)> find_beside;
     // Optional, for a collection: where in a folder the player chose this game's file may be (the names a
     // collection of such files gives it), tried in turn with `check`
     std::function<std::vector<std::filesystem::path>(const std::filesystem::path &folder)> candidates;
@@ -231,7 +280,7 @@ const Description &describe();
 // ends, if they have it.
 struct CollectionGame {
     const char *id;          // short name: --play ID, --page ID, and its sections of the launcher.ini
-    const char *name;        // as the player reads it; its folder too (as LAUNCHER_GAME_NAME is a port's)
+    const char *name;        // as the player reads it; its folder too, unless `folder` says (as LAUNCHER_GAME_NAME is a port's)
     const char *exe;         // its program, beside the launcher (as LAUNCHER_GAME_EXE)
     const char *home_env;    // a variable naming a folder to use instead of its own, for tests (LAUNCHER_HOME_ENV)
     Description description; // what a launcher of its own is told (its pages, if any, are not shown)
@@ -239,6 +288,18 @@ struct CollectionGame {
     // with a page of their own are under one row of the sidebar, which opens and closes and has a page of the series'
     // games, and are kept together in the player's order and on the Games page.
     const char *series = nullptr;
+    // Its folder's name, when that is not `name` (a game given another name on the page, whose folder, with the
+    // player's settings and saves in it, stays the one it had); nullptr: `name`.
+    const char *folder = nullptr;
+    // When it came out, as "YYYY-MM-DD" (or "YYYY-MM", "YYYY"), for sorting the games by it; nullptr: not known (last)
+    const char *released = nullptr;
+    // The hardware it ran on, as the player reads it ("CV1000"), or nullptr. When the games name two or more, the
+    // Games page has a choice of which to list (all, or one of them), and the sidebar follows it.
+    const char *hardware = nullptr;
+    // The id of the game it is a mod of (a community change of that game's ROM set: "sf2hf"), or nullptr. Its row in
+    // the sidebar is under that game's, which opens and closes like a series' row, so that a game's mods don't fill
+    // the list; it moves with that game, and is listed after it on the Games page and its series' page.
+    const char *mod_of = nullptr;
 };
 
 // A choice of a multi-game mode's: a row of its card on the Multi game page, kept in launcher.ini under
@@ -279,6 +340,16 @@ struct MultiMode {
     int next_code = 3;
 };
 
+// A file the collection ships beside its games that the player opens in another program (a page for the browser, say):
+// a row of the Games page's Tools card, whose button has the system open it. `file` is its name beside the programs
+// (Linux, Windows) or in the app's Resources (macOS); a row whose file is in neither is not shown. Not on Android.
+struct Tool {
+    const char *title;
+    const char *detail;
+    const char *button; // "Open"
+    const char *file;   // "diorama.html"
+};
+
 struct Collection {
     const char *subtitle = "";
     const char *intro = "";       // the Games page's first lines
@@ -309,9 +380,20 @@ struct Collection {
     const char *room = nullptr;
     int room_protocol = 0;
     const char *file_name = "game file"; // what a game's file is called, as the Online page says it ("ROM set")
+    // The Games page's Tools card, after the games (none: no card)
+    std::vector<Tool> tools;
     // The category of the features the Online page shows too, as the Features page does (what a match shows: the
     // ping...), or nullptr
     const char *online_features = nullptr;
+    // ... and of those, the ones the Online page shows in its Host a match card instead, under Host (the host's choices
+    // for the match: "online_set", say), comma-separated, or nullptr
+    const char *online_host_features = nullptr;
+    // A link at the top of the Online page to where the players talk (a Discord server, say): its row's title and
+    // detail, and the button that opens `community_url` in the browser. nullptr: none.
+    const char *community_url = nullptr;
+    const char *community_title = "";
+    const char *community_detail = "";
+    const char *community_button = "Open";
 };
 
 // A collection's own file defines this (and not describe()).

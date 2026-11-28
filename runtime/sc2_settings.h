@@ -32,6 +32,7 @@ struct Settings {
     bool input_display = false, combo_readout = false, hit_boxes = false, frame_data = false;
     bool no_damage[2] = {false, false}, one_hit = false;   /* the cheats */
     bool fps_counter = false;
+    bool full_height = false;   /* (d3d8_adapter.c, sc2_full_height) */
     bool hd_textures = false, texture_dump = false;   /* textures/ and textures-dump/ beside settings.ini */
     bool online_ping = true, online_delay = false, online_hide_names = false;   /* (sc2_online.h) */
 };
@@ -47,7 +48,9 @@ constexpr int XboxLanguage(int choice) { return choice == 1 ? 3 : choice == 2 ? 
 std::string ShaderPreset(int choice, const std::string &settings_path);
 
 /* Gives the runtime's host input the player's layout from settings.ini (the
-   usual one where it says nothing). The runner's alone (sc2_input.cpp). */
+   usual one where it says nothing) and which gamepad plays each port (its
+   [controllers]: the launcher's Controllers page). The runner's alone
+   (sc2_input.cpp). */
 void ApplyBindings(const std::string &path);
 
 } // namespace sc2

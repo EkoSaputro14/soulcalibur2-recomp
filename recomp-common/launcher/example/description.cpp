@@ -22,6 +22,20 @@ launcher::FileCheck check(const std::string &path) {
     return result;
 }
 
+// Where in the folder the download was unpacked to the game's file may be (launcher.h, Description::find_beside):
+// a file a release ships beside the launcher, as a port's `roms` folder would be.
+std::vector<std::filesystem::path> find_beside(const std::filesystem::path &install_folder) {
+    std::vector<std::filesystem::path> found;
+    std::error_code error;
+    for (const char *name : {"example.rom", "example.bin"}) {
+        const std::filesystem::path one = install_folder / name;
+        if (std::filesystem::is_regular_file(one, error)) {
+            found.push_back(one);
+        }
+    }
+    return found;
+}
+
 std::vector<std::string> arguments(const launcher::Launch &launch) {
     std::vector<std::string> args = {launch.file, "--settings", (launch.folder / "settings.ini").string()};
     if (launch.on("fullscreen")) {
@@ -57,7 +71,13 @@ const launcher::Description &launcher::describe() {
         d.file_filter = {"Game file", "*"};
         d.file_key = "file";
         d.check = check;
+        d.find_beside = find_beside;
+        d.community_url = "https://example.com/community"; // (a Game page with the link, as the ports' have it)
+        d.community_title = "Join us on Discord";
+        d.community_detail = "Find players for a match, tell us what to fix or add, and hear about new versions first.";
+        d.community_button = "Open Discord";
         d.arguments = arguments;
+        d.own_shaders = {"filter", 5}; // (Filter's Your own: the player's own shader presets)
         d.display = {
             {"fullscreen", "Full screen", "F11 switches while playing.", false, nullptr},
             {"high_resolution", "High resolution", "Drawn at the window's resolution. Off: the original's.", true, nullptr},

@@ -1,5 +1,7 @@
 # Soulcalibur II Recomp
 
+**[Join me on Discord](https://discord.gg/FSC9GZ6nm)**
+
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
 ![Link against Heihachi on VS Battle's character select](docs/screenshots/select-link-heihachi.jpg)
@@ -15,7 +17,7 @@ widescreen, higher resolutions and shaders.
 
 **No game files are included.** Your own Soulcalibur II Xbox disc image is the only one you need to play: the USA
 disc, or the European one (Europe, Australia), which plays in English, German, French, Spanish or Italian (the
-Language feature; for now on the Mac, and without the guests).
+Language feature; on macOS, Windows and Linux, not yet Android).
 Link and Heihachi are optional: give the launcher your own GameCube disc, PlayStation 2 disc, or both, to add
 them. This project cannot help you get any of them.
 
@@ -61,7 +63,7 @@ connection waits for the other player to come back with the same code. See [docs
 ## Free camera and photo mode
 
 Switched on in the launcher: \` (backquote) or a click of the right stick takes the game's camera and flies it,
-in fights and menus. P (or Start while flying) **pauses** the fight while the camera goes on flying; . (or White)
+in fights and menus. P (or Start while flying) **pauses** the fight while the camera goes on flying; O or . (or White)
 steps a frame; H (or Black) hides the life bars and timer; F12 saves a screenshot.
 
 | | |
@@ -77,8 +79,8 @@ steps a frame; H (or Black) hides the life bars and timer; F12 saves a screensho
   lines, or your own preset.
 - **An endless battle**: in any fight, the game plays both fighters for as long as you like (touch the controls to
   take one over).
-- **An in-game menu** (Esc, F1 or a gamepad's Back): save states, speed, training, cheats (no damage, one-hit
-  knockouts, everything unlocked), online, sound, quit.
+- **An in-game menu** (Esc, F1, a gamepad's Guide or Back), laid out as the other ports': online, display, the speed,
+  sound, cheats (no damage, one-hit knockouts, everything unlocked), training mode, save states, reset and quit.
 - **Android**: the launcher and the game in one app for 64-bit phones and tablets (Android 10 or later, Vulkan),
   with touch controls (a stick, the four attack buttons, Start and the menu) beside any gamepad.
 - **A launcher** that checks your disc, builds the guests, sets features and both players' keys and buttons, hosts
@@ -124,7 +126,9 @@ private/venv/bin/python tools/build_game.py app   # build/Soulcalibur II Recomp.
 
 Linux and Windows builds: `tools/release/linux.sh` and `tools/release/windows.sh` (in Docker); Android:
 `tools/release/android.sh` (the Android SDK and NDK; see the script). Generated code and
-everything taken from the disc stay in `private/`, which git ignores. How the port works is in [docs](docs/README.md).
+everything taken from the disc stay in `private/`, which git ignores. A release (every system's download, the tag
+and the GitHub release) is one command, `tools/release/release.sh minor`: [docs/RELEASING.md](docs/RELEASING.md).
+How the port works is in [docs](docs/README.md).
 
 ## Credits
 

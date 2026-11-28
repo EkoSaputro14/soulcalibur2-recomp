@@ -269,7 +269,7 @@ const launcher::Description &launcher::describe() {
         d.arguments = arguments;
         d.display = {
             {"fullscreen", "Full screen", "F11 switches while playing.", console_session(), nullptr},
-            {"widescreen", "Widescreen", "The game's own 16:9 mode: menus, fights and the HUD laid out wide.", true, nullptr},
+            {"widescreen", "Widescreen", "The game's own 16:9 mode: fights shown wide, menus and the HUD kept in their shape.", true, nullptr},
             {"free_camera", "Free camera", "` (backquote) or clicking the right stick takes the camera and flies it; "
                                           "the same again gives it back.", false, nullptr},
         };
@@ -287,8 +287,13 @@ const launcher::Description &launcher::describe() {
         d.online.room = "https://soulcalibur2-online.tmcleroy.workers.dev/v1/room";
         d.online.room_protocol = 1001;
         d.online.game = "soulcalibur2";
+        d.online.delay_argument = "--net-delay"; // (the host's, sent to the one who joins: runtime/sc2_netplay.cpp)
         d.online_page = true;            // (online play on its own page, after Game)
         d.own_pages_after_game = true;   // (Game, Online, then Guest and Textures)
+        d.community_url = "https://discord.gg/FSC9GZ6nm"; // (at the top of the Online page)
+        d.community_title = "Join us on Discord";
+        d.community_detail = "Find players for a match, tell us what to fix or add, and hear about new versions first.";
+        d.community_button = "Open Discord";
         d.bindings = sc2::BindingTable();
         d.controls_heading = "WHILE PLAYING";
         d.controls = {{"Keys", "Esc or F1: menu (sound, quit)   F11: full screen. On a gamepad: Back opens and "

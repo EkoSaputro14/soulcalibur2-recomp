@@ -9,9 +9,13 @@ the GameCube, SLUS_206.43 on the PS2). What goes where:
   /4: two blocks appended after Spawn's, 24 (Link) and 25 (Heihachi), built from Spawn's like the guest's
       (build_guest.py); a guest without a disc leaves its block empty. Slot 38 of each holds the guest's
       profile (below), which the runtime puts in the program's tables (runtime/sc2_guest.cpp).
+      The final boss's form for each guest (forms.py) goes in the places its own disc has it: Link's at 16 and
+      32, Heihachi's at 18 and 34.
   /2: each guest's select-screen entries in its own places (the versions keep one entry per character, empty
       for the others: Link's at 84, 146, 178, 284, 422, 470-472; Heihachi's at 85, 147, 179, 285, 423,
-      473-474); its grid icons appended to /2/5 part 2 and its large icons to /2/9 and /2/10 part 0.
+      473-474); their Special pictures, which the Xbox has Spawn's of at 493 and 495, at 479-480 (Link) and
+      481-482 (Heihachi), entries the disc leaves empty; its grid icons appended to /2/5 part 2 and its large
+      icons to /2/9 and /2/10 part 0, and its Art Gallery thumbnails to /2/395-397.
 
 The profile (slot 38): 'GPRF', u32 character, u32 offset of the select-name glyph string (or 0), u32 offset of
 the character's select-grid cell (36 bytes in the Xbox's byte order: s16 character, s16 costumes, u32
@@ -26,6 +30,7 @@ import struct
 import sys
 
 import build_guest
+import forms
 import ps2tex
 import textures
 from olnk import Olnk, build, build_pack, pack_alignment, pack_parts
@@ -141,8 +146,30 @@ def _new_block(x4, entries, make):
 # (/2 index the conversion gives, the guest's own): its profile, voices, select art, portrait, poses, and the picture
 # its profile's unlock shows (/2/297 + its profile item: 48 Link, 49 Heihachi, runtime/sc2_guest.cpp; the guest
 # slot's costume picture on its disc)
-LINK_UI = [(86, 84), (148, 146), (180, 178), (286, 284), (424, 422), (475, 470), (476, 471), (477, 472), (343, 345)]
-HEIHACHI_UI = [(86, 85), (148, 147), (180, 179), (286, 285), (424, 423), (475, 473), (476, 474), (343, 346)]
+# and their own Special pictures (the two black-and-white pictures with Soul Edge and Soul Calibur, which the Xbox
+# has Spawn's of: 493 and 495) in /2 entries the disc leaves empty
+LINK_UI = [(86, 84), (148, 146), (180, 178), (286, 284), (424, 422), (475, 470), (476, 471), (477, 472), (343, 345),
+           (493, 479), (495, 480)]
+HEIHACHI_UI = [(86, 85), (148, 147), (180, 179), (286, 285), (424, 423), (475, 473), (476, 474), (343, 346),
+               (493, 481), (495, 482)]
+
+
+class Layout:
+    """The Xbox disc's /2, as the US disc numbers it or the European one (Europe, Australia: 585 entries to the US
+    disc's 516). The European disc has the same entries up to 87, then the Arcade endings' text in its four other
+    languages where the US disc has empty entries, so every entry from the US disc's 95 on is one lower; its other
+    languages' text and pictures follow the US disc's last entry. Its large select-grid icons (/2/10 part 0) are 6
+    more, before the characters'; /2/9 is as the US disc's. (guest/build.cpp, Layout, the same)"""
+    def __init__(self, x2):
+        self.european = x2.count == 585
+        if not self.european and x2.count != 516:
+            sys.exit("the Xbox disc's menus are not Soulcalibur II's (USA or Europe)")
+
+    def ui(self, us):
+        return us - 1 if self.european and us >= 88 else us
+
+    def large(self, us):
+        return us + 6 if self.european else us
 
 
 def _flags(vxt, k):
@@ -155,16 +182,18 @@ def build_roster(xbox_path, gc_path, ps2_path, output):
     xroot = Olnk.open(xbox_path)
     top, top_times = xroot.entries()
     x4, x2 = xroot.child(4), xroot.child(2)
+    layout = Layout(x2)
     e4, t4 = x4.entries()
     e2, t2 = x2.entries()
     e4 = e4 + [None] * 78
     t4 = t4 + t4[SPAWN_BLOCK:SPAWN_BLOCK + 39] * 2
     icons_x = pack_parts(x2.bytes(5))
-    # The Art Gallery's thumbnails (runtime/sc2_guest.cpp, the gallery's slots): Hi-Res's (/2/395) gets Link's
-    # portrait, then Heihachi's and his two illustrations (Illustrations has room for three only); Illustrations'
-    # (/2/396) gets Link's three. Each from the guest slot's textures on its disc.
-    hires, illus = x2.bytes(395), x2.bytes(396)
-    hires_new, illus_new = [], []
+    # The Art Gallery's thumbnails (runtime/sc2_guest.cpp, ApplyGallery), Link's first: Hi-Res's (/2/395) gets their
+    # portraits, Illustrations' (/2/396) Link's three and Heihachi's two, Special's (/2/397) their two pictures with
+    # Soul Edge and Soul Calibur. Each from the guest slot's textures on its disc.
+    hires_entry, illus_entry, special_entry = layout.ui(395), layout.ui(396), layout.ui(397)
+    hires, illus, special = x2.bytes(hires_entry), x2.bytes(illus_entry), x2.bytes(special_entry)
+    hires_new, illus_new, special_new = [], [], []
     small, large9, large10 = icons_x[2], x2.bytes(9), pack_parts(x2.bytes(10))
     small_new, large9_new, large10_new = [], [], []
 
@@ -175,17 +204,22 @@ def build_roster(xbox_path, gc_path, ps2_path, output):
         program = Dol(_program(gc_path, GAMECUBE[0]))
         block[38] = profile(program, *GAMECUBE[1:], LINK)
         e4[block_start(LINK):block_start(LINK) + 39] = block
-        ui = build_guest.guest_ui(x2, g2)
+        for fight in (forms.FIRST, forms.SECOND):
+            e4[fight + forms.LINK_FORM] = forms.link_form(x4.bytes(fight + forms.SPAWN_FORM),
+                                                           g4.bytes(fight + forms.LINK_FORM))
+        ui = build_guest.guest_ui(x2, g2, layout.ui)
         for spawn, own in LINK_UI:
-            e2[own] = ui[spawn]
+            e2[layout.ui(own)] = ui[spawn]
         gicons, g9, g10 = pack_parts(g2.bytes(5), True)[2], g2.bytes(9), pack_parts(g2.bytes(10), True)[0]
         for k in range(4):
             small_new.append((_flags(small, 51),) + textures.c8_texture(gicons, 51 + k))
             large9_new.append((_flags(large9, 98),) + textures.c8_texture(g9, 98 + k))
-            large10_new.append((_flags(large10[0], 100),) + textures.c8_texture(g10, 100 + k))
+            large10_new.append((_flags(large10[0], layout.large(100)),) + textures.c8_texture(g10, 100 + k))
         hires_new.append((_flags(hires, 20),) + textures.c8_texture(g2.bytes(395), 20))
         for k in (20, 35, 41):
             illus_new.append((_flags(illus, k),) + textures.c8_texture(g2.bytes(396), k))
+        for k in (5, 7):
+            special_new.append((_flags(special, k),) + textures.c8_texture(g2.bytes(397), k))
 
     if ps2_path:
         proot = Olnk.open(ps2_path)
@@ -194,25 +228,32 @@ def build_roster(xbox_path, gc_path, ps2_path, output):
         program = Elf(_program(ps2_path, PS2[0]))
         block[38] = profile(program, *PS2[1:], HEIHACHI)
         e4[block_start(HEIHACHI):block_start(HEIHACHI) + 39] = block
-        work = list(e2)
-        build_guest.heihachi_ui(x2, p2, work)
+        for fight in (forms.FIRST, forms.SECOND):
+            e4[fight + forms.HEIHACHI_FORM] = forms.heihachi_form(x4.bytes(fight + forms.SPAWN_FORM),
+                                                                   p4.bytes(fight + forms.HEIHACHI_FORM))
+        work = list(e2)   # (scratch: Heihachi's entries at the US disc's indexes)
+        build_guest.heihachi_ui_entries(x2, p2, work, layout.ui)
         for spawn, own in HEIHACHI_UI:
-            e2[own] = work[spawn]
+            e2[layout.ui(own)] = work[spawn]
         picons, p9, p10 = (ps2tex.Bank(pack_parts(p2.bytes(5))[2]), ps2tex.Bank(p2.bytes(9)),
                            ps2tex.Bank(pack_parts(p2.bytes(10))[0]))
         for k in range(2):
             small_new.append((_flags(small, 51),) + picons.texture(51 + k).paletted())
             large9_new.append((_flags(large9, 98),) + p9.texture(98 + k).paletted())
-            large10_new.append((_flags(large10[0], 100),) + p10.texture(100 + k).paletted())
-        p395, p396 = ps2tex.Bank(p2.bytes(395)), ps2tex.Bank(p2.bytes(396))
+            large10_new.append((_flags(large10[0], layout.large(100)),) + p10.texture(100 + k).paletted())
+        p395, p396, p397 = ps2tex.Bank(p2.bytes(395)), ps2tex.Bank(p2.bytes(396)), ps2tex.Bank(p2.bytes(397))
         hires_new.append((_flags(hires, 20),) + p395.texture(20).paletted())
         for k in (20, 35):
-            hires_new.append((_flags(hires, 20),) + p396.texture(k).paletted())
+            illus_new.append((_flags(illus, k),) + p396.texture(k).paletted())
+        for k in (5, 7):
+            special_new.append((_flags(special, k),) + p397.texture(k).paletted())
 
     if hires_new:
-        e2[395] = textures.append_p8(hires, hires_new)
+        e2[hires_entry] = textures.append_p8(hires, hires_new)
     if illus_new:
-        e2[396] = textures.append_p8(illus, illus_new)
+        e2[illus_entry] = textures.append_p8(illus, illus_new)
+    if special_new:
+        e2[special_entry] = textures.append_p8(special, special_new)
     icons_x[2] = textures.append_p8(small, small_new)
     e2[5] = build_pack(icons_x, alignment=pack_alignment(x2.bytes(5)))
     e2[9] = textures.append_p8(large9, large9_new)

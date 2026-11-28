@@ -205,6 +205,113 @@ static uint32_t stream_vertices(uint32_t first, uint32_t *stride)
     return (uint32_t)offset;
 }
 
+/* SC2's 16:9 mode (the Xbox's widescreen video setting) narrows its cameras' horizontal scale from 0.77 of the
+   vertical (4:3) to 0.612, where the same picture shown 16:9 needs 0.77 x 3/4 = 0.5775: its 3D came out 6% too
+   wide. A perspective projection with the 16:9 mode's ratio is narrowed to it (the x column, about the centre); in a
+   frame shown 4:3 (recomp_d3d8_frame_wide, the menus) it is put back to the 4:3 game's 0.77. */
+static void widescreen_projection(float projection[16])
+{
+    static int wide = -1;
+    if (wide < 0) {
+        const char *env = getenv("RECOMP_D3D_WIDESCREEN");
+        wide = env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+    }
+    if (!wide || projection[11] == 0.0f || projection[5] == 0.0f) return;
+    const float ratio = fabsf(projection[0] / projection[5]);
+    if (ratio < 0.60f || ratio > 0.625f) return;
+    const float k = (recomp_d3d8_frame_wide() ? 0.77f * 0.75f : 0.77f) / ratio;
+    projection[0] *= k;
+    projection[4] *= k;
+    projection[8] *= k;
+    projection[12] *= k;
+}
+
+/* Stage 0 has a texture (a resource, or one written inline in the push buffer). */
+static bool stage0_textured(uint32_t device)
+{
+    RecompD3dTextureDesc inline_texture;
+    return *recomp_memory_u32(device + 0xb68u) != 0u || recomp_d3d8_resource_inline_texture(0u, &inline_texture);
+}
+
+/* The 2D in SC2's 16:9 mode: the game lays its menus, screens and HUD out on the same 640x480 as in 4:3, which the
+   16:9 picture stretched by a third (as the Xbox's own on a 16:9 television). Screen-space draws (pretransformed, or
+   through an orthographic projection) on the 640x480 picture are drawn 3/4 as wide about its middle, so the 2D keeps
+   its shape, as a 4:3 picture in the middle of the 16:9 one; ones across the whole width (backgrounds, fades, screen
+   effects) still cover it, points at the left or right edge stay there, and a narrow piece at an edge (the select
+   frame's pillars) stays at it. True when the draw was narrowed. */
+static bool widescreen_2d(const RecompD3dVertexLayout *layout, RecompD3dPresenterDrawCommand *draw,
+                          const float viewport[6], bool textured, uint8_t **packed, float *moved_by)
+{
+    static int wide = -1;
+    if (wide < 0) {
+        const char *env = getenv("RECOMP_D3D_WIDESCREEN");
+        wide = env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
+    }
+    if (!wide || !recomp_d3d8_frame_wide() || viewport[2] != 640.0f || viewport[3] < 448.0f ||
+        draw->vertex_count == 0u)
+        return false;
+    const uint8_t *bytes = (const uint8_t *)draw->vertex_bytes;
+    const uint32_t stride = draw->vertex_stride, at = layout->position_offset;
+    float low = 1e30f, high = -1e30f;
+    for (uint32_t i = 0u; i < draw->vertex_count; ++i) {
+        float position[3];
+        memcpy(position, bytes + (size_t)i * stride + at, sizeof position);
+        float x = position[0];
+        if (!layout->pretransformed) {   /* to the viewport's pixels through the orthographic transform */
+            const float *t = draw->transform;
+            const float clip = position[0] * t[0] + position[1] * t[4] + position[2] * t[8] + t[12];
+            x = viewport[0] + (clip + 1.0f) * 0.5f * viewport[2];
+        }
+        if (x < low) low = x;
+        if (x > high) high = x;
+    }
+    const float left = viewport[0], right = viewport[0] + viewport[2], centre = left + viewport[2] * 0.5f;
+    if (low <= left + 1.0f && high >= right - 1.0f) return false;
+    const float *t = draw->transform;
+    /* (a band or panel out to an edge, a quarter of the width or more, or a plain colour's piece of one: the ends of
+       the bar under a fight's subtitles, which left gaps between them and its middle; a narrow textured piece
+       there, a frame's pillar, keeps its shape and moves with the edge, shift pixels, so it is still at it) */
+    const bool touches = low <= left + 1.0f || high >= right - 1.0f;
+    const bool at_edge = touches && (high - low >= viewport[2] * 0.25f || !textured);
+    const float shift = !touches || at_edge ? 0.0f
+                        : low <= left + 1.0f ? low - (centre + (low - centre) * 0.75f)
+                                             : high - (centre + (high - centre) * 0.75f);
+    *moved_by = shift;
+    if (!layout->pretransformed && (!at_edge || fabsf(t[0]) < 1e-12f || t[1] != 0.0f)) {
+        /* (the whole draw through its transform; one at an edge whose x is not the position's own, turned or
+           sheared, is left as it is) */
+        if (at_edge) return false;
+        draw->transform[0] *= 0.75f;
+        draw->transform[4] *= 0.75f;
+        draw->transform[8] *= 0.75f;
+        draw->transform[12] = draw->transform[12] * 0.75f + shift * 2.0f / viewport[2] * draw->transform[15];
+        return true;
+    }
+    if (*packed == NULL) {
+        *packed = malloc((size_t)stride * draw->vertex_count);
+        if (*packed == NULL) recomp_stop(2, "d3d8:draw-vertex-allocation");
+        memcpy(*packed, bytes, (size_t)stride * draw->vertex_count);
+        draw->vertex_bytes = *packed;
+    }
+    /* Each vertex moves 3/4 of the way to the middle, but in a band or panel out to an edge one at the picture's left
+       or right edge stays there: what the game builds out to an edge (the versus screen's name bars, the menus'
+       panels, in pieces) still reaches it, its inner end moving in with the rest, and the pieces still meet. */
+    for (uint32_t i = 0u; i < draw->vertex_count; ++i) {
+        uint8_t *v = *packed + (size_t)i * stride + at;
+        float position[3];
+        memcpy(position, v, sizeof position);
+        float x = position[0];
+        if (!layout->pretransformed)
+            x = left + ((position[0] * t[0] + position[1] * t[4] + position[2] * t[8] + t[12]) + 1.0f) * 0.5f * viewport[2];
+        if (at_edge && (x <= left + 1.0f || x >= right - 1.0f)) continue;
+        const float moved = centre + (x - centre) * 0.75f + shift;
+        if (layout->pretransformed) position[0] = moved;
+        else position[0] += (moved - x) * 2.0f / viewport[2] / t[0];
+        memcpy(v, &position[0], sizeof position[0]);
+    }
+    return true;
+}
+
 static void multiply(const float left[16], const float right[16], float result[16], const char *site)
 {
     for (uint32_t row = 0u; row < 4u; ++row) {
@@ -2040,6 +2147,172 @@ static void general_fixed_stages(uint32_t device, const RecompD3dVertexLayout *l
     }
 }
 
+/* Texture coordinates of fixed-function vertices a pixel shader shades
+   (general_combiners), made here on a copy of the vertices: the general
+   vertex shader passes UV sets as they are.
+
+   TEXTURETRANSFORMFLAGS COUNT2 over a UV set: every stage's meshes keep
+   their UVs in 0..1 and tile, place and scroll them (floors, walls, water)
+   with the stage's texture matrix. The SDK's upload (0x34f7d0, case 0x220)
+   makes that s = u m00 + v m10 + m20, t = u m01 + v m11 + m21.
+
+   Generated coordinates (TEXCOORDINDEX's high word, with COUNT2): the shine
+   on metal, armour, weapons and wet stone is a small environment map on
+   stage 1, looked up by the camera-space normal (1) or the camera-space
+   reflection vector (3); 2 is the camera-space position. The vector g goes
+   through the stage's texture matrix as (g, 1): SC2's is the sphere map's
+   0.5 g + 0.5. Each such stage gets a UV set of its own after the vertices'
+   (the FVF grows by one set, the stage reads it). The normal is taken to
+   camera space as the fixed-function pipeline does (the inverse transpose
+   of the model view, made unit length under NORMALIZENORMALS).
+
+   Returns the copy (the draw's vertices from then on), or NULL when nothing
+   is transformed or generated.
+   shortcut: a set two stages read through different matrices keeps its UVs
+   (none seen), as do COUNT3 and projected flags; a generated stage with
+   other flags, or with no room for another set, keeps the UV set it named. */
+static uint8_t *transform_texcoords(uint32_t device, const RecompD3dVertexLayout *layout,
+    RecompD3dPresenterDrawCommand *draw)
+{
+    enum { UNUSED, PLAIN, TRANSFORMED, MIXED };
+    if (layout->pretransformed || layout->texcoord_count > 4u) return NULL;
+    uint32_t stage[4][32];
+    recomp_guest_load(stage, STAGES, sizeof stage);
+    float matrix[4][16], generated_matrix[4][16];
+    uint32_t use[4] = {UNUSED, UNUSED, UNUSED, UNUSED};
+    uint32_t generated[4] = {0u, 0u, 0u, 0u}, generated_stage[4], generated_count = 0u;
+    bool any = false;
+    for (uint32_t i = 0u; i < RECOMP_D3D_PIXEL_STAGES && i < 4u; ++i) {
+        const uint32_t set = stage[i][28] & 0xffffu, kind = stage[i][28] >> 16u, flags = stage[i][21];
+        if (!draw->pixel_program.stages[i].sampled || (flags != 0u && flags != 2u)) continue;
+        float m[16];
+        if (flags != 0u) {
+            recomp_guest_load(m, device + 0x8c0u + i * 0x40u, sizeof m);
+            bool finite = true;
+            for (uint32_t k = 0u; k < 16u; ++k) finite = finite && (k % 4u > 1u || isfinite(m[k]));
+            if (!finite) continue;
+        }
+        if (kind != 0u) {
+            if (flags != 2u || kind > 3u || layout->texcoord_count + generated_count >= 4u ||
+                (kind != 2u && layout->normal_offset == RECOMP_D3D_FVF_ABSENT))
+                continue;
+            generated[generated_count] = kind;
+            generated_stage[generated_count] = i;
+            memcpy(generated_matrix[generated_count++], m, sizeof m);
+            continue;
+        }
+        if (set >= layout->texcoord_count) continue;
+        const bool identity = flags == 0u ||
+            (m[0] == 1.0f && m[1] == 0.0f && m[4] == 0.0f && m[5] == 1.0f && m[8] == 0.0f && m[9] == 0.0f);
+        if (identity) {
+            use[set] = use[set] == UNUSED || use[set] == PLAIN ? PLAIN : MIXED;
+        } else if (use[set] == UNUSED) {
+            use[set] = TRANSFORMED;
+            memcpy(matrix[set], m, sizeof m);
+        } else if (use[set] != TRANSFORMED || memcmp(matrix[set], m, sizeof m) != 0) {
+            use[set] = MIXED;
+        }
+    }
+    for (uint32_t set = 0u; set < layout->texcoord_count; ++set) {
+        if (use[set] == MIXED) {
+            static bool reported;
+            if (!reported) fprintf(stderr, "recomp d3d8: a UV set read through two texture matrices keeps its UVs\n");
+            reported = true;
+        }
+        any = any || use[set] == TRANSFORMED;
+    }
+    /* The model view, and the normals' way through it, for generated coordinates */
+    float eye[16], normal[16];
+    const bool unit = *recomp_memory_u32(0x0015e5c8u) != 0u;
+    if (generated_count != 0u) {
+        if (model_view_active) {
+            memcpy(eye, model_view, sizeof eye);
+        } else {
+            float world[16], view[16];
+            recomp_guest_load(world, device + 0x9c0u, sizeof world);
+            recomp_guest_load(view, device + 0x840u, sizeof view);
+            multiply(world, view, eye, "texgen-eye");
+        }
+        bool usable = true;
+        for (uint32_t k = 0u; k < 16u; ++k) usable = usable && isfinite(eye[k]);
+        /* (a model view with no inverse has no normals to look anything up by: the stage keeps its UV set) */
+        if (!usable || !(unit ? recomp_d3d_normal_adjugate(eye, normal, NULL) : recomp_d3d_normal_transform(eye, normal)))
+            generated_count = 0u;
+    }
+    if (!any && generated_count == 0u) return NULL;
+    /* (the vertices as their FVF lays them out: a stream's stride may be longer) */
+    const uint32_t old_stride = draw->vertex_stride < layout->stride ? draw->vertex_stride : layout->stride;
+    const uint32_t stride = layout->stride + generated_count * 8u;
+    uint8_t *out = malloc((size_t)stride * draw->vertex_count);
+    if (out == NULL) recomp_stop(2, "d3d8:texture-transform-allocation");
+    const uint8_t *from = draw->vertex_bytes;
+    for (uint32_t v = 0u; v < draw->vertex_count; ++v) {
+        uint8_t *vertex = out + (size_t)v * stride;
+        memcpy(vertex, from + (size_t)v * draw->vertex_stride, old_stride);
+        for (uint32_t set = 0u; set < layout->texcoord_count; ++set) {
+            if (use[set] != TRANSFORMED) continue;
+            const float *m = matrix[set];
+            float uv[2];
+            memcpy(uv, vertex + layout->texcoord_offset + set * 8u, sizeof uv);
+            const float st[2] = {uv[0] * m[0] + uv[1] * m[4] + m[8], uv[0] * m[1] + uv[1] * m[5] + m[9]};
+            memcpy(vertex + layout->texcoord_offset + set * 8u, st, sizeof st);
+        }
+        if (generated_count == 0u) continue;
+        float p[3], n[3] = {0.0f, 0.0f, 0.0f}, e[3], c[3] = {0.0f, 0.0f, 0.0f};
+        memcpy(p, vertex + layout->position_offset, sizeof p);
+        for (uint32_t k = 0u; k < 3u; ++k) e[k] = p[0] * eye[k] + p[1] * eye[4u + k] + p[2] * eye[8u + k] + eye[12u + k];
+        if (layout->normal_offset != RECOMP_D3D_FVF_ABSENT) {
+            memcpy(n, vertex + layout->normal_offset, sizeof n);
+            for (uint32_t k = 0u; k < 3u; ++k) c[k] = n[0] * normal[k] + n[1] * normal[4u + k] + n[2] * normal[8u + k];
+            const float length = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+            if (unit && length > 0.0f) for (uint32_t k = 0u; k < 3u; ++k) c[k] /= length;
+        }
+        for (uint32_t g = 0u; g < generated_count; ++g) {
+            float vector[3];
+            if (generated[g] == 1u) {
+                memcpy(vector, c, sizeof vector);
+            } else if (generated[g] == 2u) {
+                memcpy(vector, e, sizeof vector);
+            } else {
+                /* the eye's ray to the vertex, mirrored in the normal */
+                const float length = sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+                float ray[3] = {0.0f, 0.0f, 1.0f};
+                if (length > 0.0f) for (uint32_t k = 0u; k < 3u; ++k) ray[k] = e[k] / length;
+                const float d = 2.0f * (ray[0] * c[0] + ray[1] * c[1] + ray[2] * c[2]);
+                for (uint32_t k = 0u; k < 3u; ++k) vector[k] = ray[k] - d * c[k];
+            }
+            const float *m = generated_matrix[g];
+            float st[2] = {vector[0] * m[0] + vector[1] * m[4] + vector[2] * m[8] + m[12],
+                vector[0] * m[1] + vector[1] * m[5] + vector[2] * m[9] + m[13]};
+            if (!isfinite(st[0]) || !isfinite(st[1])) st[0] = st[1] = 0.0f;
+            memcpy(vertex + layout->stride + g * 8u, st, sizeof st);
+        }
+    }
+    for (uint32_t g = 0u; g < generated_count; ++g)
+        draw->pixel_program.stages[generated_stage[g]].texcoord = layout->texcoord_count + g;
+    draw->fvf += generated_count * 0x100u;
+    draw->vertex_stride = stride;
+    draw->vertex_bytes = out;
+    return out;
+}
+
+/* SetBackBufferScale(x, y): the Xbox draws into that share of the back buffer and its display stretches it back to
+   the whole picture. SC2's 4:3 modes set y 0.889 (480 lines) or 0.804 (and x 0.575) and draw their 2D, which goes
+   through SetModelView past the device's own scaling, that much smaller, about the viewport's top left; the 3D the
+   device draws full size here (its scale is not applied), so the 2D is stretched back alone: without it the menus and
+   select screens' 2D stopped at 89% of the height, black under it, and came out a ninth too flat. */
+static float back_buffer_scale[2] = {1.0f, 1.0f};
+
+static void back_buffer_unscale(float t[16])
+{
+    /* (clip x about the viewport's left, -w, and y about its top, +w) */
+    for (uint32_t row = 0u; row < 4u; ++row) {
+        float *r = t + row * 4u;
+        if (back_buffer_scale[0] < 1.0f) r[0] = (r[0] + r[3]) / back_buffer_scale[0] - r[3];
+        if (back_buffer_scale[1] < 1.0f) r[1] = r[3] - (r[3] - r[1]) / back_buffer_scale[1];
+    }
+}
+
 /* The clip-space transform for a SetModelView composite. NV2A applies the
    composite to vertices and reads pixels of the (supersampled) target:
    pixel = (v C).xy / w + viewport origin, depth = (v C).z / w / zscale.
@@ -2226,18 +2499,19 @@ static void submit_draw(uint32_t primitive, uint32_t count, uint32_t vertices,
         if (tail != 0u) {
             /* SetStateUP (0x3506f0) and DrawVerticesUP copy each declaration, then
                add stride - declaration size; overlapping records are valid. */
-            uint8_t *packed = scratch_alloc(&scratch_vertices, (size_t)layout.stride * draw->vertex_count,
+            uint8_t *packed_tail = scratch_alloc(&scratch_vertices, (size_t)layout.stride * draw->vertex_count,
                 "d3d8:draw-vertex-allocation");
             for (uint32_t i = 0u; i < draw->vertex_count; ++i)
-                memcpy(packed + i * layout.stride, (const uint8_t *)draw->vertex_bytes + i * stride, layout.stride);
-            draw->vertex_bytes = packed;
+                memcpy(packed_tail + i * layout.stride, (const uint8_t *)draw->vertex_bytes + i * stride, layout.stride);
+            draw->vertex_bytes = packed_tail;
             draw->vertex_stride = layout.stride;
         }
     }
     draw->primitive_type = primitive;
     draw->triangle_count = triangles;
+    bool flat = false;   /* (an orthographic projection: 2D art drawn through SetModelView) */
     if (!layout.pretransformed && !program) {
-        static bool cached_vp_valid;
+        static bool cached_vp_valid, cached_vp_wide;
         static float cached_view[16], cached_proj[16], cached_vp[16];
         float view[16], projection[16], world[16], vp[16], blend[3][16];
         recomp_guest_load(view, device + 0x840u, sizeof view);
@@ -2247,8 +2521,9 @@ static void submit_draw(uint32_t primitive, uint32_t count, uint32_t vertices,
         if (layout.blend_weight_count != 0u) {
             recomp_guest_load(blend, device + 0xa00u, layout.blend_weight_count * sizeof blend[0]);
         }
+        const bool frame_wide_now = recomp_d3d8_frame_wide();
         uint32_t nonfinite = 0u;
-        const bool vp_hit = cached_vp_valid &&
+        const bool vp_hit = cached_vp_valid && cached_vp_wide == frame_wide_now &&
             memcmp(view, cached_view, sizeof view) == 0 &&
             memcmp(projection, cached_proj, sizeof projection) == 0;
         if (!vp_hit) {
@@ -2271,10 +2546,12 @@ static void submit_draw(uint32_t primitive, uint32_t count, uint32_t vertices,
         if (vp_hit) {
             memcpy(vp, cached_vp, sizeof vp);
         } else {
+            memcpy(cached_proj, projection, sizeof projection);
+            widescreen_projection(projection);
             multiply(view, projection, vp, "view-projection");
             memcpy(cached_view, view, sizeof view);
-            memcpy(cached_proj, projection, sizeof projection);
             memcpy(cached_vp, vp, sizeof vp);
+            cached_vp_wide = frame_wide_now;
             cached_vp_valid = true;
         }
         if (model_view_active) {
@@ -2296,6 +2573,9 @@ static void submit_draw(uint32_t primitive, uint32_t count, uint32_t vertices,
         }
         else multiply(world, vp, draw->transform, "world");
         draw->has_transform = true;
+        flat = draw->transform[3] == 0.0f && draw->transform[7] == 0.0f && draw->transform[11] == 0.0f &&
+               draw->transform[15] != 0.0f;
+        if (flat && model_view_active) back_buffer_unscale(draw->transform);
         draw->blend_weight_count = layout.blend_weight_count;
         if (layout.blend_weight_count != 0u &&
             *recomp_memory_u32(0x0015e5b4u) != layout.blend_weight_count * 2u - 1u)
@@ -2308,10 +2588,21 @@ static void submit_draw(uint32_t primitive, uint32_t count, uint32_t vertices,
     const float rect[6] = {(float)viewport.x, (float)viewport.y, (float)viewport.width,
         (float)viewport.height, viewport.min_z, viewport.max_z};
     memcpy(draw->viewport, rect, sizeof rect);
-    /* Program draws carry the offset in c59. */
+    /* Program draws carry the offset in c59. The device's offset is the API's
+       (SetScreenSpaceOffset: SC2 keeps -0.5, -0.5) plus the SDK's 0.53125
+       raster bias, in NV2A pixels, whose centres are half integers like the
+       host's. Pretransformed vertices are in legacy pixels (centres on
+       integers), which the presenter moves by half a pixel itself, so they
+       take the API offset alone. Vertices that go through a transform land
+       in host pixels already and take the whole offset, 1/32 of a pixel with
+       SC2's: with the API offset alone they sat half a pixel up and left, and
+       above the Xbox's resolution the screens' 2D art (the select and versus
+       screens' frames and fades, drawn through SetModelView) stopped half a
+       line short of the bottom edge, where the picture under it showed. */
     if (!program) {
         recomp_guest_load(draw->screen_space_offset, device + 0xad8u, sizeof draw->screen_space_offset);
-        for (uint32_t i = 0u; i < 2u; ++i) draw->screen_space_offset[i] -= 0.53125f;
+        if (layout.pretransformed)
+            for (uint32_t i = 0u; i < 2u; ++i) draw->screen_space_offset[i] -= 0.53125f;
     }
     const uint32_t scissors = *recomp_memory_u32(device + 0x17e0u);
     if (scissors > 1u || (scissors != 0u && *recomp_memory_u32(device + 0x17e4u) != 0u))
@@ -2324,6 +2615,16 @@ static void submit_draw(uint32_t primitive, uint32_t count, uint32_t vertices,
         const int32_t clip[4] = {(int32_t)viewport.x, (int32_t)viewport.y,
             (int32_t)(viewport.x + viewport.width), (int32_t)(viewport.y + viewport.height)};
         memcpy(draw->scissor, clip, sizeof clip);
+    }
+    float moved_by = 0.0f;
+    uint8_t *packed = NULL;
+    if (!program && (layout.pretransformed || flat) && widescreen_2d(&layout, draw, rect, stage0_textured(device), &packed, &moved_by) &&
+        scissors != 0u) {
+        const float centre = rect[0] + rect[2] * 0.5f;
+        if ((float)draw->scissor[0] > rect[0] + 1.0f)
+            draw->scissor[0] = (int32_t)floorf(centre + ((float)draw->scissor[0] - centre) * 0.75f + moved_by);
+        if ((float)draw->scissor[2] < rect[0] + rect[2] - 1.0f)
+            draw->scissor[2] = (int32_t)ceilf(centre + ((float)draw->scissor[2] - centre) * 0.75f + moved_by);
     }
     const RecompD3dRenderStateModel *state = recomp_d3d8_state_model();
     const bool native_line = primitive == 2u && !program && draw->fvf == 0x42u &&
@@ -2381,13 +2682,16 @@ static void submit_draw(uint32_t primitive, uint32_t count, uint32_t vertices,
     /* Every other draw goes to the general pixel program, lit and fogged by
        general_lighting and general_fog instead of attach_lighting's
        recognised paths. */
+    uint8_t *transformed = NULL;
     if (points && (program || *recomp_memory_u32(device + PIXEL_HANDLE) != 0u)) {
         recomp_stop(2, "d3d8:draw-points-unbound");
     } else if (points) {
         (void)point_sprites(device, &layout, draw);
     } else {
-        if (*recomp_memory_u32(device + PIXEL_HANDLE) != 0u) general_combiners(device, &layout, draw);
-        else general_fixed_stages(device, &layout, draw, program);
+        if (*recomp_memory_u32(device + PIXEL_HANDLE) != 0u) {
+            general_combiners(device, &layout, draw);
+            if (!program) transformed = transform_texcoords(device, &layout, draw);
+        } else general_fixed_stages(device, &layout, draw, program);
         if (!program) general_lighting(device, &layout, draw);
         general_fog(device, &layout, draw, program);
     }
@@ -2418,6 +2722,8 @@ static void submit_draw(uint32_t primitive, uint32_t count, uint32_t vertices,
             recomp_scene_freeze_overlay_hidden()))
         recomp_d3d8_submit(&command);
     ++draw_submitted;
+    free(transformed);
+    free(packed);
 }
 
 static void draw_up(void)
@@ -2666,10 +2972,7 @@ static void logic_op(void)
     kernel_return(1u, 0u);
 }
 
-/* SetBackBufferScale(x, y), stdcall floats in (0, 1]: SC2 draws into the top
-   0.889 of its back buffer (its 10x11 pixel-aspect mode). Recorded for the
-   draw path; shortcut: the presenter does not yet scale the viewport. */
-static float back_buffer_scale[2] = {1.0f, 1.0f};
+/* SetBackBufferScale(x, y), stdcall floats in (0, 1]: back_buffer_scale. */
 
 static void set_back_buffer_scale(void)
 {

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "d3d8_adapter.h"
+#include "sc2_hooks.h"
 #include "d3d8_state_adapter.h"
 #include "d3d8_resource_adapter.h"
 #include "d3d_card_model.h"
@@ -122,9 +123,17 @@ uint32_t sc2_frame_thread;
 
 void recomp_d3d8_submit(const RecompD3dPresenterCommand *command)
 {
+    /* (a frame shown after unshown ones can sample what those would have drawn: a scene change's picture of the
+       screen before it, never made. Such a draw is left out for a while after, where alone it would stop the game:
+       Weapon Master's missions at any speed above full.) */
+    static unsigned unshown_lately;
     if (sc2_fast_forward && command->type != RECOMP_D3D_PRESENTER_COMMAND_VISIBILITY_BEGIN &&
         command->type != RECOMP_D3D_PRESENTER_COMMAND_VISIBILITY_END &&
-        command->type != RECOMP_D3D_PRESENTER_COMMAND_DRAW_COVERAGE) return;
+        command->type != RECOMP_D3D_PRESENTER_COMMAND_DRAW_COVERAGE) {
+        unshown_lately = 100000u;
+        return;
+    }
+    if (unshown_lately) --unshown_lately;
     if ((command->type == RECOMP_D3D_PRESENTER_COMMAND_CLEAR && command->data.clear.clear_color &&
          !command->data.clear.target.offscreen) ||
         (command->type == RECOMP_D3D_PRESENTER_COMMAND_DRAW && !command->data.draw.target.offscreen)) {
@@ -132,6 +141,12 @@ void recomp_d3d8_submit(const RecompD3dPresenterCommand *command)
     }
     const RecompD3dPresenterError error = recomp_d3d_presenter_submit(presenter, command);
     if (error == RECOMP_D3D_PRESENTER_CLOSED) recomp_stop(0, "host-window-closed");
+    if (error != RECOMP_D3D_PRESENTER_OK && command->type == RECOMP_D3D_PRESENTER_COMMAND_DRAW && unshown_lately) {
+        static bool said;
+        if (!said) fprintf(stderr, "recomp d3d8: a draw after unshown frames left out (%u)\n", (unsigned)error);
+        said = true;
+        return;
+    }
     if (error != RECOMP_D3D_PRESENTER_OK) {
         recomp_stop(2, "d3d8:presenter:%u:command=%u:ret=%08x", (unsigned)error, (unsigned)command->type,
             *recomp_memory_u32(recomp_runtime.registers.esp));
@@ -669,11 +684,17 @@ static void black_band(const RecompD3dPresenterTarget *target, uint32_t top, uin
     RecompD3dPresenterCommand command = {.type = RECOMP_D3D_PRESENTER_COMMAND_DRAW};
     recomp_d3d_card_draw(&black, 1u, 1u, (float)target->color.width, (float)target->color.height, 1.0f, 0u, vertices,
         &command.data.draw);
-    const float w = (float)target->color.width, y0 = (float)top, y1 = (float)bottom;
-    vertices[0].x = 0.0f; vertices[0].y = y0;
-    vertices[1].x = w;    vertices[1].y = y0;
-    vertices[2].x = 0.0f; vertices[2].y = y1;
-    vertices[3].x = w;    vertices[3].y = y1;
+    /* The vertices are in legacy pixels, whose centres are on integers: row r is r - 0.5 to r + 0.5. With the
+       rows' own numbers the band sat half a line low, and above the Xbox's resolution the bottom bar's first half
+       line kept the clear's colour (a strip of the stage's backdrop colour under the picture). The band's outer
+       edges go past the target's. */
+    const float w = (float)target->color.width + 1.0f, x0 = -1.0f;
+    const float y0 = top == 0u ? -1.0f : (float)top - 0.5f;
+    const float y1 = bottom >= target->color.height ? (float)bottom + 1.0f : (float)bottom - 0.5f;
+    vertices[0].x = x0; vertices[0].y = y0;
+    vertices[1].x = w;  vertices[1].y = y0;
+    vertices[2].x = x0; vertices[2].y = y1;
+    vertices[3].x = w;  vertices[3].y = y1;
     command.data.draw.texture.data = 0xfff10000u; /* (its own texture key: not the boot cards') */
     command.data.draw.target = *target;
     recomp_d3d8_submit(&command);
@@ -748,6 +769,55 @@ static void clear(void)
     recomp_runtime.registers.esp = entry + 28u;
 }
 
+/* SC2's 16:9 mode in its fights only. The game lays its menus and screens out on 640x480 (its 16:9 mode narrows its
+   cameras and its sprites, follow_frame_shape), so outside a fight (scene [0x398700] 7, its versus screen aside), the attract mode's fighter profiles
+   between its demonstration fights (9) and the Arcade ending (13), which are 3D across the picture, a frame is drawn as the 4:3 game draws it and shown 4:3, black at the sides: the select
+   screens' portraits and models keep their shape as on a 4:3 television (a player's report, 2026-11-26). Decided
+   at each Swap for the frame drawn after it; the presenter takes it with the frame it is drawn into. */
+static int frame_wide = -1;
+
+/* A match's opening steps (0x3C000; the step [0x398942], frames into it [0x398944], counting through the whole
+   step): 2 the versus screen, the fighters' portraits facing each other, 1 the stage's introduction and the fight.
+   The versus screen is laid out as the select screens are, so it is shown 4:3 too, and so is the crossfade from it
+   into the stage (gone by 56 frames into step 1). */
+static bool versus_screen(void)
+{
+    const int16_t step = *(const int16_t *)recomp_memory(0x00398942u, 2u);
+    const int32_t frames = *(const int32_t *)recomp_memory(0x00398944u, 4u);
+    return step == 2 || (step == 1 && frames < 60);
+}
+
+/* Fill the screen's height (sc2_settings.cpp, full_height): the game draws its picture on 448 of the 480 lines, 16 black
+   above and below (the viewport 0,16-640,464), which the GameCube and PS2 versions show over the whole height. The
+   presenter leaves the bars off and stretches the rest (recomp_d3d_present_fill); clean view, which takes a match's
+   letterbox off its own way, goes without. */
+bool sc2_full_height;
+
+static bool scene_wide(void)
+{
+    const uint32_t scene = *recomp_memory_u32(0x00398700u);
+    return (scene == 7u && !versus_screen()) || scene == 9u || scene == 13u;
+}
+
+bool recomp_d3d8_frame_wide(void)
+{
+    if (frame_wide < 0) frame_wide = scene_wide();
+    return frame_wide != 0;
+}
+
+/* The game's 16:9 mode lays out more of its 2D than its fights: its sprites (0x2ABC0 and the rest that ask 0x20250)
+   are narrowed about the middle for a 16:9 television, by the 2D layer's widescreen byte ([0x38E570] + 0x4C, set at
+   boot from the video setting), so the select screens' icons and portraits came out a fifth too narrow in a frame
+   shown 4:3. That byte follows the frame's shape: the game's own 4:3 layout in a frame shown 4:3, its 16:9 one in
+   the fights. */
+static void follow_frame_shape(void)
+{
+    /* (the game's 16:9 mode: the display's widescreen byte 0x38F908, which the byte is copied from at boot) */
+    const uint32_t layer = *recomp_memory_u32(0x0038e570u);
+    if (layer == 0u || *(const uint8_t *)recomp_memory(0x0038f908u, 1u) == 0u) return;
+    *(uint8_t *)recomp_memory(layer + 0x4cu, 1u) = frame_wide != 0;
+}
+
 static void swap(void)
 {
     const uint32_t entry = recomp_runtime.registers.esp;
@@ -767,7 +837,16 @@ static void swap(void)
     if (!sc2_fast_forward) recomp_d3d_wait_present();
     /* (clean view, the HUD hidden: a match's letterbox left off, the picture filling the window) */
     recomp_d3d_present_crop = recomp_scene_freeze_overlay_hidden() ? letterbox_share : 0.0f;
+    recomp_d3d_present_fill = sc2_full_height && recomp_d3d_present_crop == 0.0f ? 16.0f / 480.0f : 0.0f;
+    /* (a Swap that keeps the shown frame, while the game loads, keeps it at the shape it was shown at) */
+    if (!result.command.data.present.keep_shown && recomp_d3d_present_narrow == recomp_d3d8_frame_wide()) {
+        recomp_d3d_present_narrow = !recomp_d3d8_frame_wide();
+        fprintf(stderr, "recomp d3d8: frames shown %s (scene %u)\n", recomp_d3d_present_narrow ? "4:3" : "as set",
+            *recomp_memory_u32(0x00398700u));
+    }
     recomp_d3d8_submit(&result.command);
+    frame_wide = scene_wide();
+    follow_frame_shape();
     back_buffer_displayed = true;
     back_buffer_saved = false;
     if (display_mode_pending) {

@@ -12,6 +12,7 @@
 #include <SDL3/SDL.h>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <future>
 #include <memory>
@@ -23,6 +24,7 @@
 #include "game_process.h"
 #include "launcher.h"
 #include "online.h"
+#include "own_shaders.h"
 #include "settings.h"
 #ifdef LAUNCHER_UPDATE_REPO
 #include "update.h"
@@ -73,6 +75,10 @@ public:
     // main.cpp switches them off for those frames. (A collection's launcher, whose games can run several at
     // once, is paused only while one runs and the launcher's window is not the one in front.)
     bool navigation_paused() const;
+    // The gamepad being tested on the Controllers page (0: none): its buttons and sticks only show in the test there,
+    // and move nothing in the launcher (main.cpp leaves it out of ImGui's gamepads), until its B is held for a second,
+    // the test is stopped with the mouse or another gamepad, or the page is left
+    SDL_JoystickID testing_pad() const { return testing_pad_; }
     // A finger dragged on a touch screen (main.cpp): over the sidebar (x, in the window's points, is in it) its list is
     // scrolled by `by` points, as the mouse wheel scrolls it; false where it is not the sidebar's
     bool scroll_sidebar(float x, float by);
@@ -84,6 +90,8 @@ private:
         std::string id;                  // a collection's game's (a port's: "")
         std::string name;                // its name; its player folder is named by it
         std::string series;              // a collection's game's series (launcher::CollectionGame::series), or ""
+        std::string released, hardware;  // (launcher::CollectionGame's: for sorting and the hardware choice)
+        std::string mod_of;              // the id of the game it is a mod of (launcher::CollectionGame::mod_of), or ""
         std::string exe;                 // its program, beside the launcher
         std::string file_section;        // launcher.ini: where its file is ("game", or "game.<id>")
         std::string video_section;       // its Display switches ("video", or "video.<id>")
@@ -91,10 +99,12 @@ private:
         recomp::Ini settings;            // its settings.ini: features, controls
         std::vector<recomp::FeatureInfo> features;
         std::string features_error;
+        std::string program_note;        // what its program's --list-features says of it (settings.h: FeatureListNote), or ""
         std::string file_path;
         launcher::FileCheck file;        // (under mutex_ when checked on a thread)
         std::atomic<bool> checking{false};
         std::thread checker;
+        bool nearby_tried = false;       // (Description::find_nearby was asked: once, when it had no usable file)
         std::vector<int> values_before;  // its features' values when it was started (a collection's: what its menu changed)
         GameProcess game;                // its program, while it runs (a collection's games can run at once)
         bool was_running = false;
@@ -104,10 +114,18 @@ private:
         // What another game's menu changed of a feature they share while this one was running: set when it
         // ends, unless its own menu changed the same feature
         std::vector<std::pair<std::string, int>> pending;
+        // Its own shader preset (own_shaders.h) when it was started, and another game's menu's choice of one while it
+        // ran, as `pending` (has_pending_own: there is one)
+        std::string own_shader_before, pending_own;
+        bool has_pending_own = false;
 
         explicit Slot(const std::filesystem::path& settings_path) : settings(settings_path) {}
         std::filesystem::path program() const;
+        // (looked for on the disk at most every two seconds: the pages ask for each game many times a frame, and
+        // a look on the disk is slow on Windows)
         bool has_program() const;
+        mutable bool program_here = false;
+        mutable std::chrono::steady_clock::time_point program_looked{};
     };
     // A feature more than one of a collection's games has, set for all of them at once
     struct Shared {
@@ -120,10 +138,13 @@ private:
         int value;
         std::string note;  // ("": none)
         size_t index;      // in the list it came from
+        std::vector<bool> hidden = {};  // (its choices left out of the dropdown: the port's choice_shown; empty: none)
     };
 
     // A game's feature on the pages: the port's feature_shown, given the game's file if it was found good
     bool feature_shown(const Slot& one, size_t feature);
+    // ... and which of its choices the port's choice_shown leaves out (empty: none)
+    std::vector<bool> hidden_choices(const Slot& one, size_t feature);
     Slot& slot() { return *slots_[slot_]; }
     const Slot& slot() const { return *slots_[slot_]; }
     // The collection's games that have a page of their own (their program here, their file chosen and usable), in
@@ -141,22 +162,48 @@ private:
     // after those that are, in the collection's order). The player changes it by dragging a game's row in the
     // sidebar, or with Move up and Move down on the game's page.
     void load_order();
+    // launcher.ini [games] sort: "" (the player's order), "name" or "released": the order load_order() makes, the
+    // player's own order kept beneath it (a game dragged while sorted makes what is shown the player's order)
+    std::string sort_by() const;
+    // The hardware the collection's games name (none, or one: no choice offered), and the one chosen
+    // (launcher.ini [games] hardware; "": all)
+    std::vector<std::string> hardwares() const;
+    std::string hardware_chosen() const;
+    // hardware_chosen() and installed_only(), worked out once a frame (frame() and a change of either forgets
+    // them): every game's row on the pages asks for them, and each answer reads launcher.ini and every game
+    void forget_filters() { filters_known_ = false; }
+    mutable bool filters_known_ = false;
+    mutable bool installed_only_ = false;
+    mutable std::string hardware_chosen_;
+    void know_filters() const;
+    // Whether the game is on the list as the hardware chosen has it
+    bool on_hardware(size_t which) const;
     // order_ with each series' games together, where its first game with a page is (else its first game)
     void group_order();
     // The games with a page as the places of the sidebar's list, in the player's order: a game, or a series' games
     // (two or more of them with a page: launcher::CollectionGame::series), which move together
     std::vector<std::vector<size_t>> units() const;
+    bool grouped(const std::vector<size_t>& unit) const;
     // A row of the sidebar after the collection's own pages: a game's, or a series' (its games', shown under it
     // while it is open). A series' row is its page: its games, each to play or go to.
     struct Row {
         size_t game = 0;       // the game's; a series': its first game's
         bool series = false;   // the series' row
-        bool inside = false;   // a game's row under its series'
+        bool inside = false;   // a game's row under its series' (or a mod's under its game's)
+        bool mod = false;      // a mod's row under the game it is a mod of (Slot::mod_of)
     };
     std::vector<Row> rows() const;
     // launcher.ini, [games] open: the series whose rows are open (their names)
     bool series_open(const std::string& series) const;
     void open_series(const std::string& series, bool open);
+    // A game's mods (Slot::mod_of): the game a mod is of, when that game has a page (else the mod is a game of its
+    // own in the list: npos); the mods of a game that have a page, in the player's order; with_mods, a list of
+    // games with each one's mods after it. launcher.ini, [games] mods_open: the games whose mods' rows are open (ids)
+    size_t mod_parent(size_t which) const;
+    std::vector<size_t> mods_of(size_t which) const;
+    std::vector<size_t> with_mods(const std::vector<size_t>& list) const;
+    bool mods_open(const std::string& id) const;
+    void open_mods(const std::string& id, bool open);
     // A change to the sidebar's rows (a series opened or closed, a game moved), the page shown staying the one it was
     // (a game's in a series that closes: the series')
     void keep_page(const std::function<void()>& change);
@@ -167,6 +214,12 @@ private:
     // Game file.
     void choose_game_file(size_t which);
     void use_game_file(size_t which, const std::string& path);
+    void clear_game_file(size_t which);
+    // A file the folder the download was unpacked to had for a game, its check already done: its file, unless the
+    // player chose one meanwhile, or the game's is usable (Description::find_beside)
+    void adopt_file(size_t which, const std::string& path, const launcher::FileCheck& file);
+    // That folder looked in, once, for the games that have no usable file (on a thread; frame() takes what it found)
+    void look_beside();
     void play(size_t which, const std::vector<std::string>& extra = {});
     // A collection's: every game's file looked for in a folder (on a thread), or a file or folder given to
     // whichever game takes it
@@ -183,6 +236,7 @@ private:
     // Features (settings.h: the rules the game follows too).
     void load_features(Slot& slot);
     void find_shared();
+    void give_shared();  // (a game new to the collection: what the others have of a shared feature)
     void set_preset(const std::string& preset);
     void set_feature(Slot& slot, size_t index, int value);
     void set_shared(size_t index, int value);
@@ -227,6 +281,9 @@ private:
     template <typename SetOffered>
     void menu_choices(float width, const FeatureRow& feature, std::vector<bool> offered, SetOffered set_offered);
     void set_menu_choices(Slot& one, size_t index, const std::vector<bool>& offered);
+    // One feature's row in a card (feature_list's, and the Online page's Host a match card's)
+    template <typename Set, typename Offered, typename SetOffered>
+    void feature_row(float width, const FeatureRow& feature, Set set, Offered offered, SetOffered set_offered);
     template <typename Set, typename Offered, typename SetOffered>
     void feature_list(float width, const std::vector<FeatureRow>& rows, const char* none, Set set, Offered offered, SetOffered set_offered,
                       bool whole = true);
@@ -241,15 +298,22 @@ private:
     // if they switched it on; and the row with that switch
     std::vector<std::string> host_arguments(const launcher::Online& online) const;
     // Join's: the match (a code or an address), and the player's name, which the game shows the other player
-    std::vector<std::string> join_arguments(const launcher::Online& online, const std::string& match) const;
+    std::vector<std::string> join_arguments(const launcher::Online& online, const std::string& match, bool watching = false) const;
     void arcade_row(float width, const launcher::Online& online);
+    // The input delay the player chose for the matches they host (`delay_argument`), added to Host's and Invite's
+    void delay_arguments(std::vector<std::string>& args, const launcher::Online& online) const;
+    // The player's Allow spectators and Input delay: as chosen, or the game's defaults (Online::spectators_default,
+    // delay_default)
+    bool spectators_on(const launcher::Online& online) const;
+    int delay_chosen(const launcher::Online& online) const;
     void lobby_card(size_t which, float width, bool ready);
     // The Online page (a collection with a lobby: Collection::lobby): host in the lobby in any game, and every game's
     // open matches
     void online_page(float width);
+    void community_card(float width, const char* url, const char* title, const char* detail, const char* button);
     void load_online();
-    // How often the lobby is fetched and the waiting room checked in at (ms): every 10 seconds, or 20 while the launcher
-    // isn't the window in front (a player in the room is gone 30 seconds after their last check-in: online/)
+    // How often the lobby is fetched and the waiting room checked in at (ms): every 3 seconds, or 10 while the launcher
+    // isn't the window in front (a player in the room is gone 15 seconds after their last check-in: online/)
     Uint64 online_every() const;
     // The lobby's list from `url`, fetched again every online_every() while it is shown; the Online page's comes with the
     // waiting room's check-in instead (one request), from a service that gives it
@@ -268,10 +332,14 @@ private:
     int place_of(Page kind) const;
     void single_online_page(float width);
     void follow_room(bool here);
-    // A card's small capitals, with "Updates every 10 seconds" at the right, and a spinner beside it while `fetching`
+    // A card's small capitals, with "Updates every 3 seconds" at the right, and a spinner beside it while `fetching`
     void live_label(const char* text, float width, bool fetching);
     // A card's only row while there is nothing in it: `text`, with a spinner while `looking`
     void empty_row(float width, const char* text, bool looking);
+    void country_row(float width);
+    // The Online page's last cards: the player's own (name, country, invitations, blocked) and Join with a code
+    void you_card(float width);
+    void join_code_card(float width);
     void room_card(float width, const std::vector<size_t>& playable);
     void invitations_card(float width);
     std::vector<std::string> invite_arguments(const launcher::Online& online, const launcher::RoomPlayer& player) const;
@@ -282,6 +350,10 @@ private:
     static const char* own_version();
     static bool version_matches(const std::string& version);
     void files_card(float width);
+    void game_files_card(const Slot& one, float width);
+    void folder_card(const char* title, const std::filesystem::path& where, bool portable, bool game, float width);
+    void tools_card(float width);
+    void language_card(float width);
 
     // The Multi game page (a collection's MultiModes): a mode's choices and games, and the run of one
     void multi_page(float width);
@@ -342,9 +414,35 @@ private:
     bool found_ready_ = false;                          // (under mutex_)
     std::string find_message_;
 
+    // The folder the download was unpacked to, looked in for the games that have no file (Description::find_beside)
+    struct FoundBeside {
+        size_t which;
+        std::string path;
+        launcher::FileCheck file;  // (the game's own check's, done on that thread)
+    };
+    std::atomic<bool> beside_wanted_{false};  // (a game's description has find_beside)
+    std::atomic<bool> beside_started_{false};
+    std::atomic<bool> beside_running_{false};  // (until frame() has taken what it found)
+    std::atomic<bool> stopping_{false};        // (the launcher is closing: the look stops after the game it is on)
+    std::thread beside_;
+    std::vector<FoundBeside> beside_found_;  // (under mutex_)
+    bool beside_ready_ = false;              // (under mutex_)
+
     char feature_search_[128] = {};  // what the Features page is narrowed to ("": all of them)
     bool focus_search_ = false;      // Ctrl+F (or Cmd+F): into the search box
     std::vector<std::string> menu_choices_open_;  // the features whose choices for the game's menu are shown
+
+    // The player's own shader presets (Description::own_shaders, own_shaders.h): the shared folder ("" for none), what
+    // was found in it (looked at again every two seconds while its rows are drawn), and the games the rows set (those
+    // of the feature list being drawn)
+    std::filesystem::path own_shaders_;
+    std::vector<recomp::shaders::Preset> own_found_;
+    std::chrono::steady_clock::time_point own_looked_{};
+    std::vector<Slot*> own_shader_slots_;
+    bool own_shader_feature(const recomp::FeatureInfo& info) const;
+    // The rows under the feature: Your own preset and the folder's (set_choice chooses the feature's own choice)
+    void own_shader_rows(float width, const FeatureRow& feature, const std::function<void(int)>& set_choice);
+    void set_own_shader(const std::string& name);
 
     std::string steam_message_;  // what Add to Steam did
     char online_address_[256] = {};  // the Online card's Join address (launcher.ini [online] address)
@@ -353,6 +451,8 @@ private:
     char online_name_[64] = {};
     // (the Online page's Join with a code: what is typed, the lookup of which game it is for, and what it said)
     char join_code_[32] = {};
+    bool join_code_open_ = false;  // (shown folded, under the page's other cards: the lobby's matches join without one)
+    bool name_up_top_ = false;     // (no name when the page was first opened: its field at the top, until the launcher closes)
     std::future<launcher::CodeLookup> join_lookup_;
     std::string join_said_;
     int join_needs_ = -1;  // (a game whose file must be chosen first: Add…)  // the player's name, as the lobby shows a match they host ([online] name)
@@ -375,6 +475,12 @@ private:
     bool relaunched_ = false;  // (the new version has been started: this one quits)
 #endif
     int selected_pad_ = 0;
+    SDL_JoystickID testing_pad_ = 0;  // (testing_pad())
+    Uint64 test_back_since_ = 0;      // when the tested gamepad's B went down (held a second: the test stops)
+    bool test_shown_ = false;         // the Controllers page drew the test in the last frame
+    void pad_test_frame();
+    recomp::PadChoices pad_choices_;  // which gamepad is which player's ([controllers]: every game's settings.ini)
+    void choose_pad_player(const std::string& identity, int player);
     recomp::Bindings bindings_{};  // (a collection's are every game's)
     std::vector<recomp::Bindings> own_bindings_;  // (a collection's: each game's own layout, for those that have one)
     int bind_slot_ = -1;          // whose layout the Controllers page shows: every game's (-1), or one game's

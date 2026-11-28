@@ -24,6 +24,21 @@ namespace {
 
 constexpr uint32_t GUEST_BLOCK = 46 + 39 * 23;
 
+/* The Xbox disc's /2 (menus, their pictures and text), as the US disc numbers it, or the European one (Europe,
+   Australia: 585 entries to the US disc's 516). The European disc has the same entries up to 87, then the Arcade
+   endings' text in its four other languages where the US disc has empty entries (88-91, the US disc's 88-94
+   making 88-93), so every entry from the US disc's 95 on is one lower; its other languages' text and pictures
+   follow the US disc's last entry. Its large select-grid icons (/2/10 part 0) are 6 more, before the characters'
+   (Spawn's 100 and 101 are its 106 and 107); /2/9, the large icons' other bank, is as the US disc's. */
+struct Layout {
+    bool european = false;
+    explicit Layout(const Olnk &x2) : european(x2.count() == 585) {
+        if (!european && x2.count() != 516) throw Error("the Xbox disc's menus are not Soulcalibur II's (USA or Europe)");
+    }
+    uint32_t ui(uint32_t us) const { return european && us >= 88 ? us - 1 : us; }      /* a /2 entry */
+    uint32_t large(uint32_t us) const { return european ? us + 6 : us; }              /* a /2/10 part 0 icon */
+};
+
 struct UiEntry {
     uint32_t gc, xbox;
     enum { Profile, Sound, Paletted, Rgba8 } kind;
@@ -32,7 +47,7 @@ const UiEntry GUEST_UI[] = {
     {84, 86, UiEntry::Profile},    {146, 148, UiEntry::Sound},  {178, 180, UiEntry::Sound},
     {284, 286, UiEntry::Paletted}, {343, 343, UiEntry::Rgba8},  {344, 344, UiEntry::Rgba8},
     {422, 424, UiEntry::Rgba8},    {470, 475, UiEntry::Rgba8},  {471, 476, UiEntry::Rgba8},
-    {472, 477, UiEntry::Rgba8},
+    {472, 477, UiEntry::Rgba8},    {493, 493, UiEntry::Rgba8},  {495, 495, UiEntry::Rgba8},
 };
 const uint32_t GUEST_ICONS[][2] = {{51, 51}, {52, 52}};   /* (Xbox, GameCube) in /2/5 part 2 */
 struct GuestTexture {
@@ -40,7 +55,8 @@ struct GuestTexture {
     int part;   /* -1: the entry is the bank */
     uint32_t texture;
 };
-const GuestTexture GUEST_TEXTURES[] = {{203, 0, 19}, {395, -1, 20}, {396, -1, 20}, {396, -1, 35}, {396, -1, 41}};
+const GuestTexture GUEST_TEXTURES[] = {{203, 0, 19}, {395, -1, 20}, {396, -1, 20}, {396, -1, 35}, {396, -1, 41},
+                                       {397, -1, 5}, {397, -1, 7}};
 struct GuestText {
     uint32_t entry, spawn, link, count;
 };
@@ -52,7 +68,7 @@ const UiEntry HEIHACHI_UI[] = {
     {85, 86, UiEntry::Profile},    {147, 148, UiEntry::Sound},  {179, 180, UiEntry::Sound},
     {285, 286, UiEntry::Paletted}, {343, 343, UiEntry::Rgba8},  {344, 344, UiEntry::Rgba8},
     {423, 424, UiEntry::Rgba8},    {473, 475, UiEntry::Rgba8},  {474, 476, UiEntry::Rgba8},
-    {473, 477, UiEntry::Rgba8},
+    {473, 477, UiEntry::Rgba8},    {493, 493, UiEntry::Rgba8},  {495, 495, UiEntry::Rgba8},
 };
 struct Ps2Texture_ {
     uint32_t entry;
@@ -60,7 +76,7 @@ struct Ps2Texture_ {
     uint32_t texture, ps2_texture;
 };
 const Ps2Texture_ HEIHACHI_TEXTURES[] = {{203, 0, 19, 19}, {395, -1, 20, 20}, {396, -1, 20, 20}, {396, -1, 35, 35},
-                                         {396, -1, 41, 20},
+                                         {396, -1, 41, 20}, {397, -1, 5, 5},   {397, -1, 7, 7},
                                          {9, -1, 98, 98},   {9, -1, 99, 99},   {10, 0, 100, 100}, {10, 0, 101, 101}};   /* silhouettes */
 
 std::vector<Bytes> parts_of(const Bytes &data, bool big_endian)
@@ -146,6 +162,30 @@ void link_block(const Olnk &x4, const Olnk &g4, std::vector<Bytes> &entries, con
     link_rest(g4, entries, step);
 }
 
+/* The final boss's form for a guest (tools/guests/forms.py): a pack of nine parts, from the guest's own disc
+   (the GameCube's /4/16 and /4/32 for Link, the PS2's /4/18 and /4/34 for Heihachi), with the Xbox's own copy of
+   the sound bank every form has (part 7, from its guest's form) and the style's sound bank re-encoded (part 8). */
+constexpr uint32_t FORM_FIRST = 7, FORM_SECOND = 23, LINK_FORM = 9, SPAWN_FORM = 10, HEIHACHI_FORM = 11;
+
+Bytes link_form(const Bytes &xbox_form, const Bytes &gc_form)
+{
+    auto parts = parts_of(gc_form, true);
+    parts.at(0) = convert_motion_bank(parts.at(0));
+    parts.at(1) = convert_form_names(parts.at(1));
+    parts.at(2) = convert_form_camera(parts.at(2));
+    parts.at(7) = parts_of(xbox_form, false).at(7);
+    parts.at(8) = convert_sound_container(parts.at(8));
+    return build_pack(parts, pack_alignment(xbox_form));
+}
+
+Bytes heihachi_form(const Bytes &xbox_form, const Bytes &ps2_form)
+{
+    auto parts = parts_of(ps2_form, false);
+    parts.at(7) = parts_of(xbox_form, false).at(7);
+    parts.at(8) = convert_sound_container(parts.at(8));
+    return build_pack(parts, pack_alignment(xbox_form));
+}
+
 Bytes names_as(Bytes table, const std::string &name)
 {
     const uint32_t count = le32(table, 4);
@@ -176,25 +216,33 @@ Bytes redirect(Bytes table, const GuestText &t)
 
 void apply_text(const Olnk &x2, std::vector<Bytes> &entries, const GuestText *table, size_t n);
 
-void guest_ui(const Olnk &x2, const Olnk &g2, std::vector<Bytes> &entries)
+/* Link's select-screen entries (GUEST_UI), each in its Xbox entry's place (as `layout` numbers it). */
+void guest_ui_entries(const Olnk &x2, const Olnk &g2, std::vector<Bytes> &entries, const Layout &layout)
 {
     for (const UiEntry &u : GUEST_UI) {
-        const Bytes g = g2.bytes(u.gc), x = x2.bytes(u.xbox);
+        const uint32_t xbox = layout.ui(u.xbox);
+        const Bytes g = g2.bytes(u.gc), x = x2.bytes(xbox);
         switch (u.kind) {
-        case UiEntry::Sound: entries.at(u.xbox) = convert_sound_container(g); break;
-        case UiEntry::Paletted: entries.at(u.xbox) = keep_flags(convert_paletted_bank(g), x); break;
-        case UiEntry::Rgba8: entries.at(u.xbox) = keep_flags(convert_rgba8_bank(g), x); break;
+        case UiEntry::Sound: entries.at(xbox) = convert_sound_container(g); break;
+        case UiEntry::Paletted: entries.at(xbox) = keep_flags(convert_paletted_bank(g), x); break;
+        case UiEntry::Rgba8: entries.at(xbox) = keep_flags(convert_rgba8_bank(g), x); break;
         case UiEntry::Profile: {
             const auto gp = parts_of(g, true), xp = parts_of(x, false);
             Bytes picture = keep_flags(convert_paletted_bank(gp.at(0)), xp.at(0));
             pad(picture, 0x800);
             std::vector<Bytes> parts = {picture};
             parts.insert(parts.end(), gp.begin() + 1, gp.end());
-            entries.at(u.xbox) = build_pack(parts, pack_alignment(x));
+            entries.at(xbox) = build_pack(parts, pack_alignment(x));
             break;
         }
         }
     }
+}
+
+/* Link in Spawn's place (the US disc only): his entries, icons, gallery pictures, name and text over Spawn's. */
+void guest_ui(const Olnk &x2, const Olnk &g2, std::vector<Bytes> &entries)
+{
+    guest_ui_entries(x2, g2, entries, Layout(x2));
     {
         const Bytes x5 = x2.bytes(5);
         auto xp = parts_of(x5, false);
@@ -326,15 +374,17 @@ std::vector<std::pair<uint32_t, Paletted>> paletted_images(Ps2Bank &bank)
     return images;
 }
 
-void heihachi_ui(const Olnk &x2, const Olnk &p2, std::vector<Bytes> &entries)
+/* Heihachi's select-screen entries (HEIHACHI_UI), each in its Xbox entry's place (as `layout` numbers it). */
+void heihachi_ui_entries(const Olnk &x2, const Olnk &p2, std::vector<Bytes> &entries, const Layout &layout)
 {
     for (const UiEntry &u : HEIHACHI_UI) {
-        const Bytes p = p2.bytes(u.gc), x = x2.bytes(u.xbox);
+        const uint32_t xbox = layout.ui(u.xbox);
+        const Bytes p = p2.bytes(u.gc), x = x2.bytes(xbox);
         switch (u.kind) {
-        case UiEntry::Sound: entries.at(u.xbox) = convert_sound_container(p); break;
+        case UiEntry::Sound: entries.at(xbox) = convert_sound_container(p); break;
         case UiEntry::Paletted: {
             Ps2Bank bank(p);
-            entries.at(u.xbox) = keep_flags(paletted_bank(paletted_images(bank)), x);
+            entries.at(xbox) = keep_flags(paletted_bank(paletted_images(bank)), x);
             break;
         }
         case UiEntry::Rgba8: {
@@ -344,7 +394,7 @@ void heihachi_ui(const Olnk &x2, const Olnk &p2, std::vector<Bytes> &entries)
                 const Ps2Texture t = bank.texture(k);
                 images.push_back({0, t.width, t.height, t.rows()});
             }
-            entries.at(u.xbox) = keep_flags(rgba8_bank(images), x);
+            entries.at(xbox) = keep_flags(rgba8_bank(images), x);
             break;
         }
         case UiEntry::Profile: {
@@ -354,11 +404,17 @@ void heihachi_ui(const Olnk &x2, const Olnk &p2, std::vector<Bytes> &entries)
             pad(picture, 0x800);
             std::vector<Bytes> parts = {picture};
             parts.insert(parts.end(), pp.begin() + 1, pp.end());
-            entries.at(u.xbox) = build_pack(parts, pack_alignment(x));
+            entries.at(xbox) = build_pack(parts, pack_alignment(x));
             break;
         }
         }
     }
+}
+
+/* Heihachi in Spawn's place (the US disc only): as guest_ui. */
+void heihachi_ui(const Olnk &x2, const Olnk &p2, std::vector<Bytes> &entries)
+{
+    heihachi_ui_entries(x2, p2, entries, Layout(x2));
     {
         const Bytes x5 = x2.bytes(5);
         auto xp = parts_of(x5, false);
@@ -406,11 +462,11 @@ void heihachi_ui(const Olnk &x2, const Olnk &p2, std::vector<Bytes> &entries)
 constexpr uint32_t ROSTER_LINK = 27, ROSTER_HEIHACHI = 28;
 constexpr uint32_t ROSTER_LINK_BLOCK = 46 + 39 * 24, ROSTER_HEIHACHI_BLOCK = 46 + 39 * 25;
 /* (/2 index the conversion gives, the guest's own; the last, the picture its profile's unlock shows: /2/297 + its profile
-   item, 48 Link and 49 Heihachi, runtime/sc2_guest.cpp) */
+   item, 48 Link and 49 Heihachi, runtime/sc2_guest.cpp. As the US disc numbers them: Layout gives the European's.) */
 const uint32_t LINK_OWN_UI[][2] = {{86, 84}, {148, 146}, {180, 178}, {286, 284}, {424, 422}, {475, 470}, {476, 471}, {477, 472},
-    {343, 345}};
+    {343, 345}, {493, 479}, {495, 480}};
 const uint32_t HEIHACHI_OWN_UI[][2] = {{86, 85}, {148, 147}, {180, 179}, {286, 285}, {424, 423}, {475, 473}, {476, 474},
-    {343, 346}};
+    {343, 346}, {493, 481}, {495, 482}};
 
 /* A program's memory: (file offset, address, size) a section, in its byte order. */
 struct Program {
@@ -511,6 +567,28 @@ uint32_t entry_flags(const Bytes &vxt, uint32_t k)
 
 } // namespace
 
+/* A GameCube conversion's error, with how the image differs from the retail disc when it does: a trimmed, re-packed
+   or otherwise changed image passes the ID check but holds other data. */
+static std::string gamecube_failure(const DiscFile &gamecube, const std::string &what)
+{
+    if (gamecube.version == GAMECUBE_VERSION && gamecube.size == GAMECUBE_ROOT_SIZE) return "GameCube disc: " + what;
+    return "GameCube disc: " + what + ". This image is not the retail disc's (version " + std::to_string(gamecube.version) +
+           ", root.olk " + std::to_string(gamecube.size) + " bytes; the disc's: version " +
+           std::to_string(GAMECUBE_VERSION) + ", " + std::to_string(GAMECUBE_ROOT_SIZE) +
+           " bytes): use a full dump (.iso, or .ciso), not a trimmed or re-packed one";
+}
+
+/* The disc's root.olk against the USA release's: the guests are read from fixed places in it, and in another
+   version's (or a changed image's) a texture bank or model is not where the builder looks ("not a VGT bank"). */
+static void check_root_size(const DiscFile &disc, const char *which, uint64_t want)
+{
+    if (disc.size != want)
+        throw Error(std::string("the ") + which + " disc's root.olk is " + std::to_string(disc.size) +
+                    " bytes, where Soulcalibur II (USA)'s is " + std::to_string(want) +
+                    ": another version of the disc, or an image a tool changed (trimmed, NKit, re-packed). "
+                    "A full dump of the USA disc will do");
+}
+
 void build_guests_root(const DiscFile &xbox, const DiscFile *gamecube, const DiscFile *ps2, const std::string &output,
                        const Progress &progress)
 {
@@ -518,6 +596,8 @@ void build_guests_root(const DiscFile &xbox, const DiscFile *gamecube, const Dis
         throw Error("the GameCube disc is " + gamecube->game_id + ", not Soulcalibur II (USA, " + GAMECUBE_ID + ")");
     if (ps2 && !ps2->game_id.empty() && ps2->game_id != PS2_ID)
         throw Error("the PlayStation 2 disc is " + ps2->game_id + ", not Soulcalibur II (USA, " + PS2_ID + ")");
+    if (gamecube) check_root_size(*gamecube, "GameCube", GAMECUBE_ROOT_SIZE);
+    if (ps2) check_root_size(*ps2, "PlayStation 2", PS2_ROOT_SIZE);
     const Olnk xroot(xbox.read, 0);
     int done = 0;
     const int total = (gamecube ? 20 : 0) + (ps2 ? 20 : 0) + 2;
@@ -526,6 +606,7 @@ void build_guests_root(const DiscFile &xbox, const DiscFile *gamecube, const Dis
     };
     auto [top, top_times] = entries_of(xroot);
     const Olnk x4 = xroot.child(4), x2 = xroot.child(2);
+    const Layout layout(x2);
     auto [e4, t4] = entries_of(x4);
     auto [e2, t2] = entries_of(x2);
     e4.resize(e4.size() + 78);
@@ -535,31 +616,58 @@ void build_guests_root(const DiscFile &xbox, const DiscFile *gamecube, const Dis
     auto large10 = parts_of(x2.bytes(10), false);
     const Bytes small = icons.at(2), large9 = x2.bytes(9);
     std::vector<std::pair<uint32_t, Paletted>> small_new, large9_new, large10_new;
-    /* The Art Gallery's thumbnails (runtime/sc2_guest.cpp, ApplyGallery): Hi-Res's (/2/395) gets Link's portrait,
-       then Heihachi's and his two illustrations; Illustrations' (/2/396) gets Link's three. */
-    const Bytes hires = x2.bytes(395), illus = x2.bytes(396);
-    std::vector<std::pair<uint32_t, Paletted>> hires_new, illus_new;
+    /* The Art Gallery's thumbnails (runtime/sc2_guest.cpp, ApplyGallery), Link's first: Hi-Res's (/2/395) gets their
+       portraits, Illustrations' (/2/396) Link's three and Heihachi's two, Special's (/2/397) their two pictures with
+       Soul Edge and Soul Calibur. */
+    const uint32_t hires_entry = layout.ui(395), illus_entry = layout.ui(396), special_entry = layout.ui(397);
+    const Bytes hires = x2.bytes(hires_entry), illus = x2.bytes(illus_entry), special = x2.bytes(special_entry);
+    std::vector<std::pair<uint32_t, Paletted>> hires_new, illus_new, special_new;
+    /* The title screen's three pictures (/2/12-14, the game choosing by the save's progress) as the GameCube's and
+       the PS2's own (their logos and copyright lines), after the disc's /2 entries: the GameCube's three, then the
+       PS2's (holes for a disc not given). The runtime shows one of the consoles' at random (sc2_guest.cpp, titles). */
+    std::vector<Bytes> titles(2 * TITLE_PICTURES);
+    /* The Collection History's pictures of the guests' own items, after the title pictures (runtime/sc2_guest.cpp,
+       SetUpTitles; sc2_guest_items.c): the GameCube's /2/344-346 (its items 47-49: Link's weapon demonstration and
+       his two outfits, /2/297 + the item) and the PS2's /2/344 (its item 47, Heihachi's demonstration). */
+    std::vector<Bytes> extras(EXTRA_PICTURES);
+    Bytes link_theme;
 
-    if (gamecube) {
+    if (gamecube) try {
         const Olnk groot(gamecube->read, 0), g4 = groot.child(4), g2 = groot.child(2);
         std::vector<Bytes> work(e4.begin(), e4.begin() + 982);
         link_block(x4, g4, work, step);
         std::vector<Bytes> block(work.begin() + GUEST_BLOCK, work.begin() + GUEST_BLOCK + 39);
         block.at(38) = roster_profile(dol_program(gamecube->program()), 0x80275A60u, 0x8028E9D8u, 0x80250520u, 1, ROSTER_LINK);
         std::copy(block.begin(), block.end(), e4.begin() + ROSTER_LINK_BLOCK);
+        for (uint32_t fight : {FORM_FIRST, FORM_SECOND})
+            e4.at(fight + LINK_FORM) = link_form(x4.bytes(fight + SPAWN_FORM), g4.bytes(fight + LINK_FORM));
         std::vector<Bytes> ui = e2;
-        guest_ui(x2, g2, ui);
-        for (const auto &pair : LINK_OWN_UI) e2.at(pair[1]) = ui.at(pair[0]);
+        guest_ui_entries(x2, g2, ui, layout);
+        for (const auto &pair : LINK_OWN_UI) e2.at(layout.ui(pair[1])) = ui.at(layout.ui(pair[0]));
+        extras.at(0) = ui.at(layout.ui(344));
+        for (uint32_t k = 1; k < 3; ++k) extras.at(k) = keep_flags(convert_rgba8_bank(g2.bytes(344 + k)), x2.bytes(layout.ui(344)));
         const Bytes gicons = parts_of(g2.bytes(5), true).at(2), g9 = g2.bytes(9), g10 = parts_of(g2.bytes(10), true).at(0);
         for (uint32_t k = 0; k < 4; ++k) {
             small_new.emplace_back(entry_flags(small, 51), c8_texture(gicons, 51 + k));
             large9_new.emplace_back(entry_flags(large9, 98), c8_texture(g9, 98 + k));
-            large10_new.emplace_back(entry_flags(large10.at(0), 100), c8_texture(g10, 100 + k));
+            large10_new.emplace_back(entry_flags(large10.at(0), layout.large(100)), c8_texture(g10, 100 + k));
         }
-        const Bytes g395 = g2.bytes(395), g396 = g2.bytes(396);
+        const Bytes g395 = g2.bytes(395), g396 = g2.bytes(396), g397 = g2.bytes(397);
         hires_new.emplace_back(entry_flags(hires, 20), c8_texture(g395, 20));
         for (uint32_t k : {20u, 35u, 41u}) illus_new.emplace_back(entry_flags(illus, k), c8_texture(g396, k));
+        for (uint32_t k : {5u, 7u}) special_new.emplace_back(entry_flags(special, k), c8_texture(g397, k));
+        for (uint32_t k = 0; k < TITLE_PICTURES; ++k) {
+            const Bytes x = x2.bytes(layout.ui(TITLE_FIRST + k));
+            titles.at(k) = keep_flags(paletted_bank({{entry_flags(x, 0), c8_texture(g2.bytes(TITLE_FIRST + k), 0)}}), x);
+        }
+        if (gamecube->music) {
+            link_theme = gamecube->music(LINK_THEME_TRACK);
+            if (link_theme.size() < 0x20 || link_theme[0] != 0x80 || link_theme[1] != 0x00)
+                throw Error("the GameCube disc's bgm.afs track " + std::to_string(LINK_THEME_TRACK) + " is not an ADX stream");
+        }
         step();
+    } catch (const std::exception &e) {
+        throw Error(gamecube_failure(*gamecube, e.what()));
     }
     if (ps2) {
         const Olnk proot(ps2->read, 0), p4 = proot.child(4), p2 = proot.child(2);
@@ -568,9 +676,12 @@ void build_guests_root(const DiscFile &xbox, const DiscFile *gamecube, const Dis
         std::vector<Bytes> block(work.begin() + GUEST_BLOCK, work.begin() + GUEST_BLOCK + 39);
         block.at(38) = roster_profile(elf_program(ps2->program()), 0x003FABB8u, 0, 0x0048F958u, 1, ROSTER_HEIHACHI);
         std::copy(block.begin(), block.end(), e4.begin() + ROSTER_HEIHACHI_BLOCK);
+        for (uint32_t fight : {FORM_FIRST, FORM_SECOND})
+            e4.at(fight + HEIHACHI_FORM) = heihachi_form(x4.bytes(fight + SPAWN_FORM), p4.bytes(fight + HEIHACHI_FORM));
         std::vector<Bytes> ui = e2;
-        heihachi_ui(x2, p2, ui);
-        for (const auto &pair : HEIHACHI_OWN_UI) e2.at(pair[1]) = ui.at(pair[0]);
+        heihachi_ui_entries(x2, p2, ui, layout);
+        for (const auto &pair : HEIHACHI_OWN_UI) e2.at(layout.ui(pair[1])) = ui.at(layout.ui(pair[0]));
+        extras.at(3) = ui.at(layout.ui(344));
         /* (the banks keep a reference to their bytes) */
         const Bytes picons_data = parts_of(p2.bytes(5), false).at(2), p9_data = p2.bytes(9),
                     p10_data = parts_of(p2.bytes(10), false).at(0);
@@ -578,22 +689,39 @@ void build_guests_root(const DiscFile &xbox, const DiscFile *gamecube, const Dis
         for (uint32_t k = 0; k < 2; ++k) {
             small_new.emplace_back(entry_flags(small, 51), picons.texture(51 + k).paletted());
             large9_new.emplace_back(entry_flags(large9, 98), p9.texture(98 + k).paletted());
-            large10_new.emplace_back(entry_flags(large10.at(0), 100), p10.texture(100 + k).paletted());
+            large10_new.emplace_back(entry_flags(large10.at(0), layout.large(100)), p10.texture(100 + k).paletted());
         }
-        const Bytes p395_data = p2.bytes(395), p396_data = p2.bytes(396);
-        Ps2Bank p395(p395_data), p396(p396_data);
+        const Bytes p395_data = p2.bytes(395), p396_data = p2.bytes(396), p397_data = p2.bytes(397);
+        Ps2Bank p395(p395_data), p396(p396_data), p397(p397_data);
         hires_new.emplace_back(entry_flags(hires, 20), p395.texture(20).paletted());
-        for (uint32_t k : {20u, 35u}) hires_new.emplace_back(entry_flags(hires, 20), p396.texture(k).paletted());
+        for (uint32_t k : {20u, 35u}) illus_new.emplace_back(entry_flags(illus, k), p396.texture(k).paletted());
+        for (uint32_t k : {5u, 7u}) special_new.emplace_back(entry_flags(special, k), p397.texture(k).paletted());
+        for (uint32_t k = 0; k < TITLE_PICTURES; ++k) {
+            const Bytes x = x2.bytes(layout.ui(TITLE_FIRST + k)), title = p2.bytes(TITLE_FIRST + k);
+            Ps2Bank bank(title);
+            titles.at(TITLE_PICTURES + k) = keep_flags(paletted_bank({{entry_flags(x, 0), bank.texture(0).paletted()}}), x);
+        }
         step();
     }
-    if (!hires_new.empty()) e2.at(395) = append_p8(hires, hires_new);
-    if (!illus_new.empty()) e2.at(396) = append_p8(illus, illus_new);
+    if (!hires_new.empty()) e2.at(hires_entry) = append_p8(hires, hires_new);
+    if (!illus_new.empty()) e2.at(illus_entry) = append_p8(illus, illus_new);
+    if (!special_new.empty()) e2.at(special_entry) = append_p8(special, special_new);
     icons.at(2) = append_p8(small, small_new);
     e2.at(5) = build_pack(icons, pack_alignment(x2.bytes(5)));
     e2.at(9) = append_p8(large9, large9_new);
     large10.at(0) = append_p8(large10.at(0), large10_new);
     e2.at(10) = build_pack(large10, pack_alignment(x2.bytes(10)));
     top.at(4) = build_olnk(e4, t4, x4.alignment(), x4.time());
+    for (Bytes &title : titles) {
+        e2.push_back(std::move(title));
+        t2.push_back(t2.at(layout.ui(TITLE_FIRST)));
+    }
+    for (Bytes &extra : extras) {
+        e2.push_back(std::move(extra));
+        t2.push_back(t2.at(layout.ui(344)));
+    }
+    e2.push_back(std::move(link_theme));
+    t2.push_back(t2.at(layout.ui(344)));
     top.at(2) = build_olnk(e2, t2, x2.alignment(), x2.time());
     step();
     const std::string stamp = output + ".version";

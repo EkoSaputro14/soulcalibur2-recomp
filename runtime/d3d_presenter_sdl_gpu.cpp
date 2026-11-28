@@ -356,6 +356,9 @@ struct RecompD3dPresenter {
     SDL_GPUShaderFormat shader_format = SDL_GPU_SHADERFORMAT_SPIRV;
     SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
     bool close_requested = false;
+    /* The mouse cursor: hidden while the mouse is still (pumpEvents) */
+    uint64_t mouse_moved_at = 0u;
+    bool cursor_hidden = false;
     bool widescreen = false;
     float scale = 1.0f;
     SDL_GPUSampleCount msaa = SDL_GPU_SAMPLECOUNT_1;
@@ -493,6 +496,16 @@ uint32_t presentClientWidth(const RecompD3dPresenter *presenter, uint64_t height
     return static_cast<uint32_t>(presenter->widescreen
         ? (height * 16u + 8u) / 9u
         : (height * 4u + 1u) / 3u);
+}
+
+uint32_t mainHeight(const RecompD3dPresenter *presenter);
+
+// The aspect the game's frame is shown at in the window: the guest's, or 4:3 for a frame the game asks to show
+// narrow (recomp_d3d_present_narrow).
+float shownAspect(const RecompD3dPresenter *presenter)
+{
+    if (presenter->widescreen && recomp_d3d_present_narrow) return 4.0f / 3.0f;
+    return static_cast<float>(presentClientWidth(presenter, mainHeight(presenter))) / mainHeight(presenter);
 }
 
 uint32_t mainHeight(const RecompD3dPresenter *presenter)
@@ -1041,8 +1054,9 @@ SDL_GPUTexture *lookupBackBufferTexture(RecompD3dPresenter *presenter,
         if (presenter->copy_mips) {
             while ((std::max(mainWidth(presenter), mainHeight(presenter)) >> levels) != 0u) ++levels;
         }
+        /* (made as the resolved frame is, a color target too) */
         copy = createTexture(presenter, SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
-            SDL_GPU_TEXTUREUSAGE_SAMPLER | (levels > 1u ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0u),
+            SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
             mainWidth(presenter), mainHeight(presenter), 1u, levels);
         if (copy == nullptr) return nullptr;
         if (previous_frame) presenter->previous_frame_mips = levels > 1u;
@@ -3278,6 +3292,12 @@ void pumpEvents(RecompD3dPresenter *presenter)
                     (SDL_GetWindowFlags(presenter->window) & SDL_WINDOW_FULLSCREEN) == 0);
         } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
             recomp_input_keyboard_reset();
+        } else if (event.type == SDL_EVENT_MOUSE_MOTION && event.motion.which != SDL_TOUCH_MOUSEID) {
+            presenter->mouse_moved_at = SDL_GetTicks();
+            if (presenter->cursor_hidden) {
+                SDL_ShowCursor();
+                presenter->cursor_hidden = false;
+            }
         } else if (event.type == SDL_EVENT_QUIT) {
             presenter->close_requested = true;
         } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
@@ -3285,6 +3305,14 @@ void pumpEvents(RecompD3dPresenter *presenter)
             presenter->close_requested = true;
         }
     }
+#ifndef __ANDROID__
+    // The mouse cursor goes away over the game's window once the mouse has been still a moment, and comes back when
+    // it moves (the in-game menu's mouse among it).
+    if (!presenter->cursor_hidden && SDL_GetTicks() - presenter->mouse_moved_at > 2000u) {
+        SDL_HideCursor();
+        presenter->cursor_hidden = true;
+    }
+#endif
 }
 
 /* Writes BGRA rows, top row first, as a bottom-up 24-bit BMP. */
@@ -3355,7 +3383,8 @@ void saveScreenshot(RecompD3dPresenter *presenter, SDL_GPUTexture *frame)
 {
     const uint32_t width = mainWidth(presenter), height = mainHeight(presenter);
     const float crop = recomp_d3d_present_crop;
-    const uint32_t left = static_cast<uint32_t>(width * crop), top = static_cast<uint32_t>(height * crop);
+    const uint32_t left = static_cast<uint32_t>(width * crop),
+                   top = static_cast<uint32_t>(height * (crop + recomp_d3d_present_fill));
     SDL_GPUTransferBufferCreateInfo info{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, width * height * 4u, 0};
     SDL_GPUTransferBuffer *download = SDL_CreateGPUTransferBuffer(presenter->device, &info);
     bool saved = false;
@@ -3716,8 +3745,7 @@ RecompD3dPresenterError submitPresent(RecompD3dPresenter *presenter, const Recom
     g_perf_present_wait_ns.fetch_add(steadyNowNs() - wait_t0, std::memory_order_relaxed);
     if (acquired && swapchain != nullptr && swap_width != 0u && swap_height != 0u) {
         // The window keeps the guest aspect; the rest of the swapchain is black.
-        const float source_aspect = static_cast<float>(presentClientWidth(presenter, mainHeight(presenter))) /
-            mainHeight(presenter);
+        const float source_aspect = shownAspect(presenter);
         int x = 0, y = 0, width = static_cast<int>(swap_width), height = static_cast<int>(swap_height);
         if (static_cast<float>(swap_width) / swap_height > source_aspect) {
             width = static_cast<int>(swap_height * source_aspect + 0.5f);
@@ -3730,7 +3758,7 @@ RecompD3dPresenterError submitPresent(RecompD3dPresenter *presenter, const Recom
         blit.source.texture = shown;
         const float crop = recomp_d3d_present_crop;
         blit.source.x = static_cast<Uint32>(mainWidth(presenter) * crop);
-        blit.source.y = static_cast<Uint32>(mainHeight(presenter) * crop);
+        blit.source.y = static_cast<Uint32>(mainHeight(presenter) * (crop + recomp_d3d_present_fill));
         blit.source.w = mainWidth(presenter) - 2u * blit.source.x;
         blit.source.h = mainHeight(presenter) - 2u * blit.source.y;
         blit.destination.texture = swapchain;
@@ -3746,7 +3774,7 @@ RecompD3dPresenterError submitPresent(RecompD3dPresenter *presenter, const Recom
             const uint32_t original_width = presenter->config.width - 2u *
                 static_cast<uint32_t>(presenter->config.width * crop);
             const uint32_t original_height = presenter->config.height - 2u *
-                static_cast<uint32_t>(presenter->config.height * crop);
+                static_cast<uint32_t>(presenter->config.height * (crop + recomp_d3d_present_fill));
             uint32_t drawn_width = 0u, drawn_height = 0u;
             if (SDL_GPUTexture *shaded = recomp_shader_chain_draw(presenter->shader_chain, commands, blit.source,
                     original_width, original_height, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
@@ -3795,8 +3823,31 @@ RecompD3dPresenterError submitPresent(RecompD3dPresenter *presenter, const Recom
         presenter->draw_log_active = false;
         unlink(presenter->draw_log_trigger);
     }
-    /* Keep the presented guest frame for GetBackBuffer(-1) once a draw has used it. */
+    /* Keep the presented guest frame, for GetBackBuffer(-1) and for a later Swap that leaves the front buffer
+       alone: SC2 holds its last frame on screen that way while it loads, fading it out with the gamma ramp, from
+       the first screen on, before any draw has read the frame back (without it the window showed the next scene's
+       half-drawn first frame fading instead, the title's "PRESS START" on black). */
     // (mips only for a copy made with them: the one a draw's bind makes has one level)
+    /* Not on Android: there the Adreno driver of a Retroid Flip 2 showed this copy as stripes and specks, held
+       on screen through every load. As before 0.6, the copy is made there only once a draw reads it (issue #132
+       of soulcalibur2-recomp). */
+#ifdef __ANDROID__
+    constexpr bool keep_first_frame = false;
+#else
+    constexpr bool keep_first_frame = true;
+#endif
+    if (keep_first_frame && presenter->previous_frame == nullptr && !kept) {
+        // (made as a draw's read makes it: an upscaled copy keeps mips for the depth-of-field downsample)
+        uint32_t levels = 1u;
+        if (presenter->copy_mips) {
+            while ((std::max(mainWidth(presenter), mainHeight(presenter)) >> levels) != 0u) ++levels;
+        }
+        // (a color target too, as the resolved frame it copies is: lookupBackBufferTexture)
+        presenter->previous_frame = createTexture(presenter, SDL_GPU_TEXTURETYPE_2D,
+            SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+            mainWidth(presenter), mainHeight(presenter), 1u, levels);
+        presenter->previous_frame_mips = levels > 1u;
+    }
     if (presenter->previous_frame != nullptr && !kept)
         copyGuestBuffer(presenter, presenter->previous_frame, presenter->previous_frame_mips);
     // On a display at a multiple of 60 Hz, the frame's end steers the game's clock (d3d_display_phase).
@@ -4521,8 +4572,7 @@ RecompD3dPresenterError d3d_backend_show_image(RecompD3dPresenter *presenter,
     if (SDL_WaitAndAcquireGPUSwapchainTexture(commands, presenter->window, &swapchain, &swap_width, &swap_height) &&
         swapchain != nullptr && swap_width != 0u && swap_height != 0u) {
         // As submitPresent places the game's frames: the guest aspect, black around it.
-        const float source_aspect = static_cast<float>(presentClientWidth(presenter, mainHeight(presenter))) /
-            mainHeight(presenter);
+        const float source_aspect = shownAspect(presenter);
         int x = 0, y = 0, w = static_cast<int>(swap_width), h = static_cast<int>(swap_height);
         if (static_cast<float>(swap_width) / swap_height > source_aspect) {
             w = static_cast<int>(swap_height * source_aspect + 0.5f);
