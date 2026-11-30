@@ -193,6 +193,10 @@ static void reportCrashes()
     for (int signal : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(signal, &action, nullptr);
 }
 
+// The game ended through exit() (recomp_stop: the menu's Quit, or a runtime error), so main() never returned
+// to set the activity's result. Finish it with "unknown" (-1, RESULT_CANCELED); the launcher then takes the exit
+// code from the "recomp stop: ... exit_code=N" line in game.log. (Never 0 here: a runtime error must not read
+// as a clean quit.)
 static void sc2_android_on_exit()
 {
     std::fflush(stdout);
@@ -205,7 +209,7 @@ static void sc2_android_on_exit()
     if (activity_class) {
         jmethodID finish_game = env->GetMethodID(activity_class, "finishGame", "(I)V");
         if (finish_game) {
-            env->CallVoidMethod(activity, finish_game, 0);
+            env->CallVoidMethod(activity, finish_game, -1);
         }
         if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(activity_class);

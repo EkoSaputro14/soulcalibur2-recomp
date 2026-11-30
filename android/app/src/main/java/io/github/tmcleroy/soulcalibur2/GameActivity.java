@@ -175,8 +175,13 @@ public class GameActivity extends SDLActivity {
         return Slot0.class;
     }
 
+    // From the game's exit() (sc2_android_on_exit): -1 = the code is in game.log's last "recomp stop:" line.
+    // (Not when main() has already returned and finished the activity with its own result.)
     public void finishGame(int code) {
-        setResult(RESULT_FIRST_USER + code);
+        if (isFinishing()) {
+            return;
+        }
+        setResult(code < 0 ? RESULT_CANCELED : RESULT_FIRST_USER + code);
         finish();
     }
 
